@@ -142,7 +142,7 @@ class WeatherPredictorEngine:
                 )
                 self.model.load_state_dict(
                     torch.load(
-                        self.model_path, map_location=torch.device("cpu")
+                        self.model_path, map_address=torch.device("cpu")
                     )
                 )
                 self.model.eval()
@@ -230,14 +230,14 @@ class WeatherInfo(BaseModel):
 
 
 class WeatherRequest(BaseModel):
-    location_str: str
+    address_str: str
 
 
 class CropAnalysisRequest(BaseModel):
     crop_name: str
     area_pyeong: float
     status_type: str  # "growing" | "planned"
-    location_str: str
+    address_str: str
     plant_date: Optional[str] = None
     recent_weather: Optional[List[WeatherInfo]] = None
 
@@ -343,12 +343,12 @@ def get_crop_key(crop_name: str) -> str:
     return "default"
 
 
-def get_grid_coords(location_str: str) -> tuple[int, int, str]:
+def get_grid_coords(address_str: str) -> tuple[int, int, str]:
     default_nx, default_ny, default_name = 60, 127, "지정 지역"
-    if not location_str or df_grid is None:
+    if not address_str or df_grid is None:
         return default_nx, default_ny, default_name
 
-    tokens = location_str.split()
+    tokens = address_str.split()
     sido = tokens[0] if len(tokens) > 0 else ""
     sigg = (
         tokens[1]
@@ -613,7 +613,7 @@ app.add_middleware(
 # --- API 엔드포인트 ---
 @app.post("/api/weather", response_model=WeatherInfo)
 async def get_current_weather(req: WeatherRequest):
-    nx, ny, _ = get_grid_coords(req.location_str)
+    nx, ny, _ = get_grid_coords(req.address_str)
     realtime = await fetch_weather_data(nx, ny)
 
     return WeatherInfo(
@@ -628,7 +628,7 @@ async def get_current_weather(req: WeatherRequest):
 
 @app.post("/api/analyze-crop", response_model=CropAnalysisResponse)
 async def analyze_crop(req: CropAnalysisRequest):
-    nx, ny, region_name = get_grid_coords(req.location_str)
+    nx, ny, region_name = get_grid_coords(req.address_str)
     weather = await fetch_weather_data(nx, ny)
     current_temp = weather["current_temp"]
     real_avg_temp = weather["avg_temp"]

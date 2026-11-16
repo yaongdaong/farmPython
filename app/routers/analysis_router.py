@@ -1,19 +1,25 @@
 # analysis_router.py: AI 병해충 진단이나 데이터 분석 관련 요청을 처리하는 라우터입니다.
 
+import httpx
+from app.config import SERVICE_KEY
 import math
 import logging
 import os
 import shutil
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Query
 from sqlalchemy.orm import Session
+from typing import List
+from app.models import Crop
+from sqlalchemy import text
 
 from app.database import get_db
-from app.models import PestDiagnosisLogModel
+from app.models import PestDiagnosisLogModel, Crop, Farm
 from app.config import CROP_TEMP_MASTER
 from app.schemas.crop import CropAnalysisRequest, CropAnalysisResponse, WeatherInfo, NotificationTrigger
-from app.services.weather_service import get_grid_coords, fetch_weather_data, calculate_accumulated_temp_with_environmental_factors
-from app.services.ai_service import predictor, pest_predictor
+from app.services.weather_service import get_grid_coords, fetch_weather_data, fetch_historical_gdd
+from app.services.weather_service import WeatherService
+from app.services.ai_service import fetch_and_calculate_market_prediction, predictor, pest_predictor, fetch_and_calculate_market_prediction
 
 logger = logging.getLogger("farm_analytics")
 router = APIRouter(prefix="/api", tags=["Analysis"])
@@ -29,6 +35,28 @@ def get_crop_spec(crop_name: str) -> dict:
             return CROP_TEMP_MASTER[key]
     return CROP_TEMP_MASTER["default"]
 
+@router.get("/crops/list")
+async def get_farm_crops(db: Session = Depends(get_db)):
+    """
+    농장 DB에 등록된 모든 작물 목록을 조회합니다.
+    """
+    try:
+        result = db.execute(text('SELECT id, name FROM "Crop"')).fetchall()
+        print(f"[Raw SQL 직접 조회 결과]: {result}")
+
+        crop_list = [row[1] for row in result if row[1]]
+
+        return {
+            "success": True,
+            "crops": crop_list,
+            "has_crops": len(crop_list) > 0
+        }
+    except Exception as e:
+        print(f"❌ [ERROR] DB 조회 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+
 # ==========================================
 # 1. 작물 생장 분석 및 GDD 예측 API
 # ==========================================
@@ -38,7 +66,7 @@ async def analyze_crop(req: CropAnalysisRequest):
         """
         작물의 파종일, 영농일지 및 기상 데이터를 기반으로 적산온도(GDD)와 예상 수확일을 분석합니다.
         """
-        nx, ny, region_name = get_grid_coords(req.location_str)
+        nx, ny, region_name = get_grid_coords(req.address_str)
         weather_data = await fetch_weather_data(nx, ny)
         
         current_weather = req.recent_weather[-1] if req.recent_weather else WeatherInfo(
@@ -102,7 +130,7 @@ async def analyze_crop(req: CropAnalysisRequest):
         if bloom_date_str:
             filtered_weather = [w for w in filtered_weather if w.date >= bloom_date_str]
 
-        past_acc_temp, env_delay_days = calculate_accumulated_temp_with_environmental_factors(
+        past_acc_temp, env_delay_days = fetch_historical_gdd(
             filtered_weather, base_temp, crop_category
         )
         remaining_gdd = max(0.0, target_temp - past_acc_temp)
@@ -183,7 +211,7 @@ async def analyze_crop(req: CropAnalysisRequest):
 # ==========================================
 # 2. AI 병해충 카메라 진단 및 DB 저장 API
 # ==========================================
-@router.post("/api/pest-diagnosis")
+@router.post("/pest-diagnosis")
 async def pest_diagnosis(image: UploadFile = File(...), db: Session = Depends(get_db)):
     """
     작물 잎 사진을 업로드받아 AI 비전 모델을 통해 병해충을 진단하고 결과를 DB에 저장합니다.
@@ -205,8 +233,8 @@ async def pest_diagnosis(image: UploadFile = File(...), db: Session = Depends(ge
 
         # 4. 데이터베이스에 진단 이력 영구 저장
         db_log = PestDiagnosisLogModel(
-            imageUrl=image_url,
-            diseaseName=disease_name,
+            image_path=image_url,
+            disease_name=disease_name,
             probability=probability,
             prescription=prescription
         )
@@ -218,11 +246,11 @@ async def pest_diagnosis(image: UploadFile = File(...), db: Session = Depends(ge
             "success": True,
             "data": {
                 "id": db_log.id,
-                "imageUrl": db_log.imageUrl,
-                "diseaseName": db_log.diseaseName,
+                "imageUrl": db_log.image_path,
+                "diseaseName": db_log.disease_name,
                 "probability": db_log.probability,
                 "prescription": db_log.prescription,
-                "createdAt": db_log.createdAt.isoformat()
+                "createdAt": db_log.created_at.isoformat() if db_log.created_at else None  # 👈 created_at으로 수정!
             }
         }
     except Exception as e:
@@ -232,3 +260,253 @@ async def pest_diagnosis(image: UploadFile = File(...), db: Session = Depends(ge
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"병해충 진단 처리 중 오류가 발생했습니다: {str(e)}"
         )
+
+# 기상청 API 및 실시간 기후 데이터 기반 파종 추천 및 시세 예측 API 
+@router.get("/crops/recommendations")
+async def get_grop_recommendations(sigungu: str = "부산 수영구"):
+    """
+    지역명(시군구)을 받아 기상청 그리드 좌표로 변환하고, 현재 기온 및 월(Season) 정보를
+    분석하여 최적의 파종 추천 작물 리스트를 동적으로 산출합니다.
+    """
+    try:
+        # 1. 기상청 격자 좌표 변환 및 실시간 날씨 데이터 조회 연동
+        nx, ny, region_name = get_grid_coords(sigungu)
+        weather_data = await fetch_weather_data(nx, ny)
+        current_temp = weather_data.get("current_temp",15.0)
+
+        # 2. 현재 월(Month)을 기준으로 계절별 맟춤 작물 동적 추천 로직
+        current_month = datetime.now().month
+        recommendations = []
+
+        if current_month in [10, 11, 12]: # 가을·겨울철 (월동 및 시설 재배 중심)
+            recommendations = [
+                {
+                    "rank": 1,
+                    "crop_name": "월동 마늘 / 양파",
+                    "description": f"{region_name} 지역 월동 재배 최적기. 현재 기온({current_temp}℃) 기준 토양 피복 및 서리·냉해 대비 필수.",
+                    "d_day": "D-5 (월동 전 파종 완료)",
+                    "category": "채소류"
+                },
+                {
+                    "rank": 2,
+                    "crop_name": "하우스 시금치 / 상추",
+                    "description": "온실 및 비닐하우스 내 단기 재배로 겨울철 직거래 수익 창출에 유리한 엽채류.",
+                    "d_day": "즉시 파종 가능",
+                    "category": "엽채류"
+                }
+            ]
+        elif current_month in [3, 4, 5]: # 봄철 (본격 파종 및 묘목 이식 시즌)
+            recommendations = [
+                {
+                    "rank": 1,
+                    "crop_name": "샤인머스캣 (포도)",
+                    "description": f"{region_name} 지역 일조량 최적화. 초기 파종/묘목 수배 및 파종적기 4월 중순.",
+                    "d_day": "D-12 (4월 15일 예정)",
+                    "category": "과수"
+                },
+                {
+                    "rank": 2,
+                    "crop_name": "참두릅 (봄나물)",
+                    "description": "소비자 직거래 단가가 높은 귀한 임산물. 노지 및 경사지 재배 적합.",
+                    "d_day": "D-18 (4월 21일 예정)",
+                    "category": "특용작물"
+                }
+            ]
+        else:  # 여름철 등 기타 시기
+            recommendations = [
+                {
+                    "rank": 1,
+                    "crop_name": "여름 고추 / 상추",
+                    "description": f"{region_name} 여름철 고온다습 환경 대응 병해충 관리형 작물.",
+                    "d_day": "즉시 관리 필요",
+                    "category": "채소류"
+                },
+                {
+                    "rank": 2,
+                    "crop_name": "가을 배추 / 무 사전 준비",
+                    "description": "폭염 이후 가을 재배를 위한 육묘장 정비 및 토양 소독 시기.",
+                    "d_day": "D-30 준비",
+                    "category": "채소류"
+                }
+            ]
+
+        return {
+            "success": True,
+            "sigungu": region_name,
+            "current_temp": current_temp,
+            "season_month": current_month,
+            "recommendations": recommendations
+        }
+
+    except Exception as e:
+        logger.error(f"파종 추천 조회 중 오류 발생: {str(e)}", exc_info=True)
+        # 예외 발생 시 안전한 기본값 반환
+        return {
+            "success": True,
+            "sigungu": sigungu,
+            "current_temp": 15.0,
+            "recommendations": [
+                {
+                    "rank": 1,
+                    "crop_name": "한지형 마늘",
+                    "description": f"{sigungu} 표준 재배 작물입니다.",
+                    "d_day": "D-7",
+                    "category":"채소류 "
+                }
+            ]
+        }
+
+@router.get("/market/price-prediction")
+async def get_market_price_prediction(crop_name: str = None, db: Session = Depends(get_db)):
+    """
+    시장 시세 예측 및 AI 출하 적기 조회 API 엔드포인트
+    """
+    try:
+        result = await fetch_and_calculate_market_prediction(db=db, crop_name=crop_name)
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# analysis_router.py 에 추가할 실시간 재해 분석 엔드포인트
+
+@router.get("/weather/hazards")
+async def analyze_weather_hazards(sigungu: str = "부산 수영구"):
+    """
+    기상청 API 데이터를 실시간으로 가져와 기온, 풍속, 강수량을 분석하고 
+    농작물 재해 위험 여부를 동적으로 산출합니다.
+    """
+    try:
+        nx, ny, region_name = get_grid_coords(sigungu)
+        weather_data = await fetch_weather_data(nx, ny)
+        
+        # 기상 데이터 분석 기반 실시간 재해 판별 로직
+        min_temp = weather_data.get("min_temp", 5.0)
+        max_wind = weather_data.get("max_wind", 5.0)
+        expected_rain = weather_data.get("rain", 0.0)
+
+        hazards = []
+
+        # 1. 서리·냉해 분석 (최저기온 3도 미만 시 경고)
+        if min_temp <= 3.0:
+            hazards.append({
+                "type": "frost",
+                "title": f"내일 새벽 서리·냉해 특보 (최저 {min_temp}℃)",
+                "level": "주의",
+                "color": "amber",
+                "description": f"저온 피해 가능성 높음. 미세살수 관수 또는 부직포 피복 처리를 권장합니다."
+            })
+        else:
+            hazards.append({
+                "type": "frost",
+                "title": f"안전 기온 유지 (최저 {min_temp}℃)",
+                "level": "정상",
+                "color": "emerald",
+                "description": f"현재 기온 기준으로 냉해 위험이 낮습니다. 정상 생육 상태를 유지하세요."
+            })
+
+        # 2. 강풍 분석 (풍속 10m/s 이상 시 경고)
+        if max_wind >= 10.0:
+            hazards.append({
+                "type": "wind",
+                "title": f"강풍 예보 (최대 {max_wind}m/s)",
+                "level": "시설점검",
+                "color": "blue",
+                "description": f"비닐하우스 개폐기 고정 상태 확인 및 측창 밀폐 처리로 파손을 예방하세요."
+            })
+        else:
+            hazards.append({
+                "type": "wind",
+                "title": f"풍속 안정 (최대 {max_wind}m/s)",
+                "level": "정상",
+                "color": "emerald",
+                "description": f"시설물 파손 위험이 없는 안정적인 바람 상태입니다."
+            })
+
+        # 3. 폭우/강수 분석 (강수량 20mm 이상 시 경고)
+        if expected_rain >= 20.0:
+            hazards.append({
+                "type": "rain",
+                "title": f"집중 강수 예보 ({expected_rain}mm)",
+                "level": "스마트관수",
+                "color": "emerald",
+                "description": f"토양 수분 과다 예상. 예정된 자동 관수량을 기존 대비 50% 축소 조정하세요."
+            })
+        else:
+            hazards.append({
+                "type": "rain",
+                "title": "강수량 보통 (토양 적정)",
+                "level": "정상",
+                "color": "emerald",
+                "description": f"현재 강수 예보량이 적정하여 기존 관수 스케줄을 유지해도 무방합니다."
+            })
+
+        return {
+            "success": True,
+            "sigungu": region_name,
+            "hazards": hazards
+        }
+    except Exception as e:
+        logger.error(f"기상 재해 분석 중 오류 발생: {str(e)}", exc_info=True)
+        return {
+            "success": False,
+            "hazards": []
+        }
+
+@router.get("/{farm_id}/integrated_-analysis")
+async def get_integrated_farm_analysis(
+    farm_id: str,
+    db: Session = Depends(get_db)
+):
+    """
+    farm_id를 기반으로 DB에서 농가 정보(위치, 작물명, 파종일)를 조회한 뒤 분석을 수행합니다.
+    """ 
+    try:
+        # 1. DB에서 농장 정보 조회 
+        farm_info = db.query(Farm).filter(Farm.id == farm_id).first()
+        if not farm_info:
+            raise HTTPException(status_code=404, detail="해당 농장 정보를 찾을 수 없습니다.")   
+
+        crop_name = farm_info.crop_name
+        address = farm_info.address
+        plant_date = farm_info.plant_date
+        area_pyeong = farm_info.area_pyeong or 300.0
+
+        # 2. CROP_TEMP_MASTER에서 작물 프로필 가져오기 없으면 default 사용)
+        crop_profile = CROP_TEMP_MASTER.get(crop_name, CROP_TEMP_MASTER["default"])
+
+        base_temp = crop_profile["base_temp"]
+        target_gdd = crop_profile["target_temp"]
+        yield_per_pyeong = crop_profile["yield_per_pyeong"]
+        category = crop_profile["category"]
+
+        # 3. 기상청 과거 ASOS 데이터 기반 적산온도(GDD) 계산 서비스 호출
+        harvest_analysis = await fetch_historical_gdd(
+            address_str=address,
+            plant_date=plant_date,
+            base_temp=base_temp,
+            target_gdd=target_gdd
+        )
+
+        # 4. KAMIS 실시간 시세 예측 서비스 호출
+        market_prediction = await fetch_and_calculate_market_prediction(db, crop_name=crop_name)
+
+        # 5. 예상 수확량 산출
+        expected_total_yield = round(area_pyeong * yield_per_pyeong, 1)
+
+        return {
+            "success": True,
+            "crop_name": crop_name,
+            "category": category,
+            "address": address,
+            "plant_date": plant_date,
+            "harvest_info": harvest_analysis,
+            "yield_info": {
+                "cultivation_area_pyeong": area_pyeong,
+                "yield_per_pyeong_kg": yield_per_pyeong,
+                "expected_total_yield_kg": expected_total_yield,
+                "growth_condition": "매우 양호"
+            },
+            "market_info": market_prediction
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

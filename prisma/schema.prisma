@@ -10,15 +10,23 @@ generator client {
 }
 
 model Farm {
-  id          Int      @id @default(autoincrement())
-  name        String
-  address     String
+  id              String    @id @default(uuid())
+  name            String
+  address        String?
+  actualArea      Float?
+  totalArea       Float?
+  statusType      String?
+  facilityType    String?
   gridX       Int
   gridY       Int
-  totalArea   Float
-  actualArea  Float
   crops       Crop[]
   createdAt   DateTime @default(now())
+
+  // 유저 외래키 및 관계 설정
+  userId      String
+  owner       User      @relation(fields: [userId], references: [id], onDelete: Cascade )
+
+  @@map("Farm")
 }
 
 model Crop {
@@ -27,11 +35,13 @@ model Crop {
   farm          Farm      @relation(fields: [farmId], references: [id], onDelete: Cascade)
   name          String
   status        String    // "PLANTED" or "PLANNED"
-  plantingDate  DateTime?
+  plantDate     DateTime?
   bloomDate     DateTime?
   harvestDate   DateTime?
-  baseTemp      Float     @default(10.0)
-  targetGdd     Float     @default(1500.0)
+  accumulatedTemp Float       @default(0.0) // 현재 누적 적산온도
+  targetTemp      Float       @default(0.0) // 목표 온도
+  baseTemp        Float       @default(0.0) // 기준 온도 (예: 마늘 0℃ 등)
+  targetGdd       Float       @default(1500.0)// 목표 적산온도
   expectedYield Float?
   logs          FarmLog[]
   createdAt     DateTime  @default(now())
@@ -48,3 +58,19 @@ model FarmLog {
   avgTemp   Float?
   createdAt DateTime @default(now())
 }
+
+model User {
+  id        String   @id @default(uuid())
+  email     String?  @unique
+  name      String?
+  password  String?
+  provider  String   @default("local")
+  socialId  String?  @unique
+  createdAt DateTime @default(now())
+
+  // 관계 필드
+  farms     Farm[]
+
+  @@map("users)  
+}
+

@@ -1,6 +1,9 @@
 # database.py / db.py: 데이터베이스 연결 세션과 엔진을 설정하는 파일입니다.   
 
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 
@@ -11,6 +14,7 @@ DATABASE_URL = os.getenv(
     "postgresql://postgres:1234@localhost:5432/postgres"
 )
 
+print("DATABASE_URL:",repr(DATABASE_URL))
 engine = create_engine(
     DATABASE_URL,
     pool_size=10,        # 기본 커넥션 풀 크기

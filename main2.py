@@ -25,7 +25,7 @@ app = FastAPI()
 class PlantingPlanRequest(BaseModel):
     item: str
     area_pyeong: float
-    location: str
+    address: str
     sido: Optional[str] = None
     sigungu: Optional[str] = None
 
@@ -34,7 +34,7 @@ class DiaryRequest(BaseModel):
     item: str
     status: str
     work: str
-    location: str = ""
+    address: str = ""
     area_pyeong: float
 
 # 수확량 계산
@@ -151,10 +151,10 @@ sales_collection = db["sales_records"]
 
 
 # --- ☀️ 날씨 API 연동 함수 (오타 완벽 수정 버전) ---
-def get_real_weather(location_str: str):
+def get_real_weather(address_str: str):
     """
     기상청 공공데이터 단기예보 API 연동 함수
-    - location_str: 예) "경상북도 영양군 입암면" 또는 "전라북도 순창군"
+    - address_str: 예) "경상북도 영양군 입암면" 또는 "전라북도 순창군"
     """
     default_weather = {
         "temp": 23.0, 
@@ -167,11 +167,11 @@ def get_real_weather(location_str: str):
         "city_name": "지정 지역"
     }
     
-    if not location_str:
+    if not address_str:
         return default_weather
         
     try:
-        tokens = location_str.split()
+        tokens = address_str.split()
         sido = tokens[0] if len(tokens) > 0 else ""
         sigg = tokens[1] if len(tokens) > 1 else (tokens[0] if len(tokens) > 0 else "")
         dong = tokens[2] if len(tokens) > 2 else ""
@@ -288,13 +288,13 @@ def get_real_weather(location_str: str):
 
 # --- 날씨 엔드포인트 ---
 @app.get("/api/farm/weather")
-async def get_weather_endpoint(location: str):
+async def get_weather_endpoint(address: str):
     """
     프론트엔드에서 특정 지역의 실시간 날씨 정보를 요청할 때 응답하는 엔드포인트
     """
-    if not location or location.strip() == "":
-        raise HTTPException(status_code=400, detail="위치 정보(location)가 필요합니다.")
-    weather_data = get_real_weather(location)
+    if not address or address.strip() == "":
+        raise HTTPException(status_code=400, detail="위치 정보(address)가 필요합니다.")
+    weather_data = get_real_weather(address)
     return weather_data
 
 
@@ -340,7 +340,7 @@ async def predict_harvest(request: DiaryRequest):
     base_total_yield_kg = area_m2 * yield_per_m2
 
     # 사용자가 입력한 주소로 날씨 조회
-    real_weather = get_real_weather(request.location)
+    real_weather = get_real_weather(request.address)
     
     # 위치 정보 기반 날씨 가중치 및 변수 도출
     weather_factor = real_weather.get("factor", 1.0)
@@ -516,7 +516,7 @@ async def predict_harvest(request: DiaryRequest):
 
         mock_prefix = "⚠️ [원격 AI 서버 과부하로 인해 로컬 백업 엔진으로 추론한] " if is_mock_ai else ""
         analysis_ment = (
-            f"{mock_prefix}📍 {request.location if request.location else '지정 지역'} ({weather_msg}) 분석 결과 및 "
+            f"{mock_prefix}📍 {request.address if request.address else '지정 지역'} ({weather_msg}) 분석 결과 및 "
             f"📐 밭 면적 {request.area_pyeong:.0f}평 기준 예상 수확량 [약 {final_yield_kg:,.1f}kg]을 종합한 보고서입니다.\n\n"
             f"빅데이터 결과에 따르면 {ai_item}는 {best_date} 경에 출하하는 것이 유리합니다. "
             f"{parsed_data.get('current_status','')}"

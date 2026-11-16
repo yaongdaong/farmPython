@@ -16,7 +16,7 @@ class WeatherInfo(BaseModel):
     solHours: float = Field(0.0, description="일조시간 (시간)")
 
 class WeatherRequest(BaseModel):
-    location_str: str = Field(..., description="조회할 지역명")
+    address_str: str = Field(..., description="조회할 지역명")
 
 class FarmingLogItem(BaseModel):
     log_date: str = Field(..., description="기록 일자")
@@ -39,7 +39,7 @@ class CropAnalysisRequest(BaseModel):
     crop_name: str = Field(..., description="작물 이름")
     area_pyeong: float = Field(100.0, description="재배 면적 (평)")
     status_type: str = Field("growing", description="재배 상태")
-    location_str: Optional[str] = Field("서울", description="지역명")
+    address_str: Optional[str] = Field("서울", description="지역명")
     target_gdd: float = Field(..., description="목표 적산온도")
     plant_date: str = Field(..., description="정식일/파종일")
     base_temp: float = Field(..., description="생육 하한온도")

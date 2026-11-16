@@ -1,44 +1,84 @@
-# models.py: 데이터베이스 테이블 구조를 정의하는 ORM 모델 파일입니다.
-
 from datetime import datetime
 from app.database import Base
 from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, Boolean
 from sqlalchemy.orm import relationship
+from sqlalchemy.dialects.postgresql import ARRAY
+import uuid
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    email = Column(String, unique=True, index=True, nullable=True)
+    name = Column(String, nullable=True)
+    password = Column(String, nullable=True)
+    social_id = Column(String, unique=True, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # 1:N 관계: 한 명의 유저는 여러 농장을 가질 수 있음
+    farms = relationship("Farm", back_populates="owner", cascade="all, delete-orphan")
+
+class Farm(Base):
+    __tablename__ = "farm"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column("name", String, nullable=False)
+    address = Column("address", String, nullable=False)
+    selectedSido = Column("selectedSido", String, nullable=True)
+    selectedSigungu = Column("selectedSigungu", String, nullable=True)
+    actualArea = Column("actualArea", Float, nullable=False)
+    totalArea = Column("totalArea", Float, nullable=False)
+    gridX = Column("gridX", Integer, nullable=False)
+    gridY = Column("gridY", Integer, nullable=False)
+    statusType = Column("statusType", String, default="PLANNED")
+    growthStatus = Column("growthStatus", String, default="영농생장기")
+    facilityType = Column("facilityType", String, nullable=True)
+    createdAt = Column("createdAt", DateTime(timezone=True), default=datetime.utcnow)
+    updatedAt = Column("updatedAt", DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    userId = Column(String, ForeignKey("users.id"),nullable=False)
+    owner = relationship("User", back_populates="farms")
+    crops = relationship("Crop", back_populates="farm", cascade="all, delete-orphan")
+    farmLogs = relationship("FarmLog", back_populates="farm", cascade="all, delete-orphan")
+    predictions = relationship("Prediction", back_populates="farm", cascade="all, delete-orphan")
+    harvests = relationship("Harvest", back_populates="farm", cascade="all, delete-orphan")
 
 
 class Crop(Base):
-    __tablename__ = "crop"
+    __tablename__ = "Crop"
 
     id = Column(Integer, primary_key=True, index=True)
     farmId = Column("farmId", Integer, ForeignKey("farm.id"), nullable=False)
     name = Column("name", String, nullable=False)
-    status = Column("status", String, nullable=False)
+    status = Column("status", String, default="ACTIVE", nullable=False)
+    
+    # 프론트엔드 UI용 필드 추가
+    area = Column("area", Integer, nullable=True)
+    stage = Column("stage", String, nullable=True)
+    facilityType = Column("facilityType", String, nullable=True)
+    currentGdd = Column("currentGdd", Integer, nullable=True)
+    
+    # Gdd 및 예측 필드 
     baseTemp = Column("baseTemp", Float, default=10.0, nullable=False)
     upperTemp = Column("upperTemp", Float, default=30.0, nullable=False)
     targetGdd = Column("targetGdd", Float, default=1500.0, nullable=False)
     expectedYield = Column("expectedYield", Float, nullable=True)
-    plantingDate = Column("plantingDate", DateTime(timezone=True), nullable=True)
+    plantDate = Column("plantDate", DateTime(timezone=True), nullable=True)
     bloomDate = Column("bloomDate", DateTime(timezone=True), nullable=True)
     harvestDate = Column("harvestDate", DateTime(timezone=True), nullable=True)
     createdAt = Column("createdAt", DateTime(timezone=True), default=datetime.utcnow)
 
     farm = relationship("Farm", back_populates="crops")
-    stages = relationship(
-        "CropStageGdd", back_populates="crop", cascade="all, delete-orphan"
-    )
-    logs = relationship(
-        "UserCropLog", back_populates="crop", cascade="all, delete-orphan"
-    )
-    farmLogs = relationship(
-        "FarmLog", back_populates="crop", cascade="all, delete-orphan"
-    )
+    stages = relationship("CropStageGdd", back_populates="crop", cascade="all, delete-orphan")
+    logs = relationship("UserCropLog", back_populates="crop", cascade="all, delete-orphan")
+    farmLogs = relationship("FarmLog", back_populates="crop", cascade="all, delete-orphan")
 
 
 class CropStageGdd(Base):
     __tablename__ = "crop_stage_gdds"
 
     id = Column(Integer, primary_key=True, index=True)
-    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=False)
+    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=False)
     stageName = Column("stageName", String, nullable=False)
     targetGdd = Column("targetGdd", Float, nullable=False)
 
@@ -50,51 +90,14 @@ class UserCropLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     userId = Column("userId", Integer, nullable=False, default=1)
-    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=False)
+    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=False)
     lastEventType = Column("lastEventType", String, default="PLANTED")
     lastEventDate = Column("lastEventDate", Date, nullable=False)
-    accumulatedGddSinceEvent = Column(
-        "accumulatedGddSinceEvent", Float, default=0.0
-    )
+    accumulatedGddSinceEvent = Column("accumulatedGddSinceEvent", Float, default=0.0)
     estimatedHarvestDate = Column("estimatedHarvestDate", Date, nullable=True)
     updatedAt = Column("updatedAt", DateTime(timezone=True), default=datetime.utcnow)
 
     crop = relationship("Crop", back_populates="logs")
-
-
-class Farm(Base):
-    __tablename__ = "farm"
-
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column("name", String, nullable=False)
-    address = Column("address", String, nullable=False)
-    actualArea = Column("actualArea", Float, nullable=False)
-    totalArea = Column("totalArea", Float, nullable=False)
-    gridX = Column("gridX", Integer, nullable=False)
-    gridY = Column("gridY", Integer, nullable=False)
-    plantDate = Column("plantDate", Date, nullable=True)
-    bloomDate = Column("bloomDate", Date, nullable=True)
-    statusType = Column("statusType", String, default="PLANNED")
-    growthStatus = Column("growthStatus", String, default="영농생장기")
-    accumulatedTemp = Column("accumulatedTemp", Float, default=0.0)
-    targetTemp = Column("targetTemp", Float, nullable=True)
-    baseTemp = Column("baseTemp", Float, nullable=True)
-    targetGdd = Column("targetGdd", Float, nullable=True)
-    facilityType = Column("facilityType", String, nullable=True)
-    createdAt = Column("createdAt", DateTime(timezone=True), default=datetime.utcnow)
-
-    crops = relationship(
-        "Crop", back_populates="farm", cascade="all, delete-orphan"
-    )
-    farmLogs = relationship(
-        "FarmLog", back_populates="farm", cascade="all, delete-orphan"
-    )
-    predictions = relationship(
-        "Prediction", back_populates="farm", cascade="all, delete-orphan"
-    )
-    harvests = relationship(
-        "Harvest", back_populates="farm", cascade="all, delete-orphan"
-    )
 
 
 class FarmLog(Base):
@@ -102,16 +105,32 @@ class FarmLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     farmId = Column("farmId", Integer, ForeignKey("farm.id"), nullable=True)
-    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=True)
+    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=True)
     date = Column("date", DateTime(timezone=True), nullable=False)
     growthStage = Column("growthStage", String, nullable=False)
     workType = Column("workType", String, nullable=False)
+    selectedTasks = Column("selectedTasks", ARRAY(String), nullable=True)  # 추가 완료
     avgTemp = Column("avgTemp", Float, nullable=True)
-    memo = Column("memo", Text, nullable=False)
+    memo = Column("memo", Text, nullable=True)
     createdAt = Column("createdAt", DateTime(timezone=True), default=datetime.utcnow)
 
     farm = relationship("Farm", back_populates="farmLogs")
     crop = relationship("Crop", back_populates="farmLogs")
+    accountItems = relationship("AccountItem", back_populates="logEntry", cascade="all, delete-orphan")
+
+
+class AccountItem(Base):
+    __tablename__ = "account_items"
+
+    id = Column(String, primary_key=True, default=lambda: str(datetime.utcnow().timestamp()))
+    calcType = Column("calcType", String, nullable=False)
+    category = Column("category", String, nullable=False)
+    item = Column("item", String, nullable=False)
+    quantity = Column("quantity", String, nullable=False)
+    amount = Column("amount", Integer, nullable=False)
+    logEntryId = Column("logEntryId", Integer, ForeignKey("farmLog.id", ondelete="CASCADE"), nullable=False)
+
+    logEntry = relationship("FarmLog", back_populates="accountItems")
 
 
 class Prediction(Base):
@@ -122,9 +141,7 @@ class Prediction(Base):
     predictedHarvestDate = Column("predictedHarvestDate", Date, nullable=True)
     predictedYield = Column("predictedYield", Float, nullable=True)
     predictedGdd = Column("predictedGdd", Float, nullable=True)
-    predictionDate = Column(
-        "predictionDate", DateTime(timezone=True), default=datetime.utcnow
-    )
+    predictionDate = Column("predictionDate", DateTime(timezone=True), default=datetime.utcnow)
 
     farm = relationship("Farm", back_populates="predictions")
 
@@ -141,6 +158,7 @@ class Harvest(Base):
 
     farm = relationship("Farm", back_populates="harvests")
 
+
 class HarvestReservationModel(Base):
     __tablename__ = "harvest_reservations"
 
@@ -154,6 +172,7 @@ class HarvestReservationModel(Base):
     smsSent = Column(Boolean, default=True)
     createdAt = Column(DateTime, default=datetime.utcnow)
 
+
 class NotificationSubscriptionModel(Base):
     __tablename__ = "notification_subscriptions"
 
@@ -162,3 +181,14 @@ class NotificationSubscriptionModel(Base):
     sigungu = Column(String, nullable=False)
     isSubscribed = Column(Boolean, default=True)
     createdAt = Column(DateTime, default=datetime.utcnow)
+
+
+class PestDiagnosisLogModel(Base):
+    __tablename__ = "pest_diagnosis_logs"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    disease_name = Column(String(100), nullable=False)
+    probability = Column(Float, nullable=False)
+    prescription = Column(Text, nullable=True)
+    image_path = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

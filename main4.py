@@ -86,7 +86,7 @@ class WeatherPredictorEngine:
         if TORCH_AVAILABLE and self.model_path.exists():
             try:
                 self.model = WeatherLSTM(input_size=4, hidden_size=64, output_days=self.output_days)
-                self.model.load_state_dict(torch.load(self.model_path, map_location=torch.device("cpu")))
+                self.model.load_state_dict(torch.load(self.model_path, map_address=torch.device("cpu")))
                 self.model.eval()
             except Exception as e:
                 print(f"⚠️ 모델 로드 실패 (Fallback 엔진으로 동작): {e}")
@@ -136,7 +136,7 @@ class WeatherInfo(BaseModel):
 
 
 class WeatherRequest(BaseModel):
-    location_str: str
+    address_str: str
 
 # 2. CropAnalysisSchema 정의 (에러 해결)
 class CropAnalysisSchema(BaseModel):
@@ -151,7 +151,7 @@ class CropAnalysisRequest(BaseModel):
     crop_name: str = Field(..., description="작물 이름")
     area_pyeong: float = Field(100.0, description="재배 면적 (평)")
     status_type: str = Field("growing", description="재배 상태 ('planned': 계획 중, 'growing': 재배 중)")
-    location_str: Optional[str] = Field("서울", description="지역명 또는 주소")
+    address_str: Optional[str] = Field("서울", description="지역명 또는 주소")
     target_gdd: float = Field(..., description="목표 적산온도")
     plant_date: str = Field(..., description="정식일/파종일 (YYYY-MM-DD)")
     base_temp: float = Field(..., description="생육 하한온도 (Base Temperature)")
@@ -243,12 +243,12 @@ def get_crop_spec(crop_name: str) -> Dict[str, Any]:
     return CROP_TEMP_MASTER["default"]
 
 
-def get_grid_coords(location_str: str) -> tuple[int, int, str]:
+def get_grid_coords(address_str: str) -> tuple[int, int, str]:
     default_nx, default_ny, default_name = 60, 127, "지정 지역"
-    if not location_str or df_grid is None:
+    if not address_str or df_grid is None:
         return default_nx, default_ny, default_name
 
-    tokens = location_str.split()
+    tokens = address_str.split()
     sido = tokens[0] if len(tokens) > 0 else ""
     sigg = tokens[1] if len(tokens) > 1 else sido
     dong = tokens[2] if len(tokens) > 2 else ""
@@ -527,7 +527,7 @@ async def get_farm_list(db: Session = Depends(get_db)):
 
 @app.post("/api/weather", response_model=WeatherInfo)
 async def get_current_weather(req: WeatherRequest):
-    nx, ny, _ = get_grid_coords(req.location_str)
+    nx, ny, _ = get_grid_coords(req.address_str)
     realtime = await fetch_weather_data(nx, ny)
     return WeatherInfo(
         temp=realtime["current_temp"],
@@ -548,7 +548,7 @@ async def analyze_crop(payload: CropAnalysisSchema):
 async def analyze_crop(req: CropAnalysisRequest):
     try:
         # 1. 위치 기반 실시간 기상 데이터 수집
-        nx, ny, region_name = get_grid_coords(req.location_str)
+        nx, ny, region_name = get_grid_coords(req.address_str)
         weather_data = await fetch_weather_data(nx, ny)
         
         current_weather = WeatherInfo(
