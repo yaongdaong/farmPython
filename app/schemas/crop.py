@@ -78,7 +78,7 @@ class CropAnalysisResponse(BaseModel):
     estimated_harvest_date: str
     harvest_buffer_range: str
     expected_yield_kg: float
-    fertilizer_schedule: List[FertilizerScheduleItem]
+    fertilizer_schedule: Optional[List[FertilizerScheduleItem]] = None
     fertilizer_recommendation: Optional[FertilizerRecommendation] = None
     notification_trigger: Optional[NotificationTrigger] = None
     analysis_report: Optional[str] = None

@@ -134,7 +134,13 @@ class WeatherService:
         ASOS 일별 기온, 강수량(sumRn), 일조시간(ss) 데이터를 함께 조회하여
         GDD 누적 및 날씨 스트레스에 따른 수확 지연일(delay_days)을 동적으로 반영합니다.
         """
-        start_dt = plant_date.replace("-", "")
+        
+    # plant_date가 문자열인지 날짜 객체인지 확인
+        if isinstance(plant_date, str):
+            start_dt = plant_date.replace("-", "")[:8]
+        else:
+            start_dt = plant_date.strftime("%Y%m%d")
+
         end_dt = datetime.now().strftime("%Y%m%d")
         
         stn_id = "278" if "의성" in address_str else ("295" if "남해" in address_str else "108")
@@ -160,9 +166,35 @@ class WeatherService:
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 response = await client.get(asos_url, params=params)
+                print(f"ASOS 응답 상태:{response.status_code}")
+
                 if response.status_code == 200:
                     data = response.json()
-                    items = data.get("response", {}).get("body", {}).get("items", {}).get("item", [])
+
+                    # 기상청 APi 응답 상태 확인
+                    response_info = data.get("response",{})
+                    header = response_info.get("header",{})
+                    body = response_info.get("body",{})
+
+                    print(f"ASOS 결과 코드: {header.get('resultCode')}")
+                    print(f"ASOS 결과 메시지: {header.get('resultMsg')}")
+
+                    items = (
+                        body.get("items",{}).get("item",[])
+                        if body else []
+                    )
+
+                    # 응답 데이터가 단일 객체인 경우 리스트로 변환
+                    if isinstance(items, dict):
+                        items = [items]
+
+                    print(f"ASOS 조회 데이터 개수: {len(items)}")
+
+                    if items:
+                        print(f"ASOS 첫 번쨰 데이터: {items[0]}")
+
+                else:
+                    print(f"ASOS HTTP 오류:{response.text}")
                     
                     for record in items:
                         avg_ta = record.get("avgTa")     # 일평균기온

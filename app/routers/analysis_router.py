@@ -1,5 +1,5 @@
 # analysis_router.py: AI 병해충 진단이나 데이터 분석 관련 요청을 처리하는 라우터입니다.
-
+import inspect
 import httpx
 from app.config import SERVICE_KEY
 import math
@@ -10,11 +10,10 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Query
 from sqlalchemy.orm import Session
 from typing import List
-from app.models import Crop
 from sqlalchemy import text
 
 from app.database import get_db
-from app.models import PestDiagnosisLogModel, Crop, Farm
+from app.models import PestDiagnosisLogModel, Crop, Farm, User
 from app.config import CROP_TEMP_MASTER
 from app.schemas.crop import CropAnalysisRequest, CropAnalysisResponse, WeatherInfo, NotificationTrigger
 from app.services.weather_service import get_grid_coords, fetch_weather_data, fetch_historical_gdd
@@ -38,23 +37,48 @@ def get_crop_spec(crop_name: str) -> dict:
 @router.get("/crops/list")
 async def get_farm_crops(db: Session = Depends(get_db)):
     """
-    농장 DB에 등록된 모든 작물 목록을 조회합니다.
+    현재 테스트 사용자가 소유한 농장의 작물 목록 조회
     """
     try:
-        result = db.execute(text('SELECT id, name FROM "Crop"')).fetchall()
-        print(f"[Raw SQL 직접 조회 결과]: {result}")
+        # 1. 테스트 사용자 조회
+        user = db.query(User).filter(
+            User.email == "test-user@local.dev"
+        ).first()
 
-        crop_list = [row[1] for row in result if row[1]]
+        if not user:
+            raise HTTPException(
+                status_code=404,
+                detail="테스트 사용자를 찾을 수 없습니다."
+            )
+
+        # 2. 해당 사용자의 농장에 속한 작물만 조회
+        crops = (
+            db.query(Crop.name)
+            .join(Farm, Crop.farmId == Farm.id)
+            .filter(Farm.userId == user.id)
+            .all()
+        )
+
+        # 3. 작물 이름만 추출
+        crop_list = [
+            row[0] for row in crops if row[0]
+        ]
 
         return {
             "success": True,
             "crops": crop_list,
             "has_crops": len(crop_list) > 0
         }
+
+    except HTTPException:
+        raise
+
     except Exception as e:
         print(f"❌ [ERROR] DB 조회 실패: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 
 # ==========================================
@@ -62,10 +86,15 @@ async def get_farm_crops(db: Session = Depends(get_db)):
 # ==========================================
 @router.post("/analyze-crop", response_model=CropAnalysisResponse)
 async def analyze_crop(req: CropAnalysisRequest):
+    print("실행 중인 파일:", inspect.getsourcefile(analyze_crop))
+    print("전달받은 파종일:", req.plant_date)
+    print("호출 함수:", inspect.getsourcefile(fetch_historical_gdd))
     try:
         """
         작물의 파종일, 영농일지 및 기상 데이터를 기반으로 적산온도(GDD)와 예상 수확일을 분석합니다.
         """
+        print("함수 위치:",inspect.getsourcefile(get_grid_coords))
+        print("비동기 함수 여부:",inspect.iscoroutinefunction(get_grid_coords))
         nx, ny, region_name = get_grid_coords(req.address_str)
         weather_data = await fetch_weather_data(nx, ny)
         
@@ -95,7 +124,9 @@ async def analyze_crop(req: CropAnalysisRequest):
         if req.status_type == "planned":
             expected_harvest_period = "6월 하순 ~ 7월 초순"
             report = f"📅 [최적 식재 시기 리포트]\n예상 총 수확량: 약 {expected_yield}kg"
-
+            print("응답 모델 파일:", CropAnalysisResponse.__module__)
+            print("응답 모델 위치:", CropAnalysisResponse.__annotations__)
+            print("필수 필드:", CropAnalysisResponse.model_fields.keys())
             return CropAnalysisResponse(
                 crop_name=req.crop_name,
                 crop_category=crop_category,
@@ -129,10 +160,17 @@ async def analyze_crop(req: CropAnalysisRequest):
         filtered_weather = req.recent_weather or []
         if bloom_date_str:
             filtered_weather = [w for w in filtered_weather if w.date >= bloom_date_str]
-
-        past_acc_temp, env_delay_days = fetch_historical_gdd(
-            filtered_weather, base_temp, crop_category
+        print("GDD 호출 직전 파종일:", req.plant_date)
+        gdd_result = await fetch_historical_gdd(
+            address_str=req.address_str,
+            plant_date=req.plant_date,
+            base_temp=base_temp,
+            target_gdd=target_temp,
+            buffer_days=buffer_days,
+            crop_category=crop_category
         )
+        past_acc_temp = gdd_result["current_accumulated_temp"]
+        env_delay_days = gdd_result["environmental_delay_days"]
         remaining_gdd = max(0.0, target_temp - past_acc_temp)
         progress_percent = min(100.0, round((past_acc_temp / target_temp) * 100, 2)) if target_temp > 0 else 0.0
 
@@ -184,7 +222,9 @@ async def analyze_crop(req: CropAnalysisRequest):
             f"• 환경 지연 패널티: +{env_delay_days}일 (일조량/연속 강우 반영)\n"
             f"• 예측 수확일: {expected_harvest_str} (약 {total_days_to_harvest}일 후)"
         )
-
+        print("응답 모델 파일:", CropAnalysisResponse.__module__)
+        print("응답 모델 위치:", CropAnalysisResponse.__annotations__)
+        print("필수 필드:", CropAnalysisResponse.model_fields.keys())
         return CropAnalysisResponse(
             crop_name=req.crop_name,
             crop_category=crop_category,
@@ -452,34 +492,98 @@ async def analyze_weather_hazards(sigungu: str = "부산 수영구"):
             "hazards": []
         }
 
-@router.get("/{farm_id}/integrated_-analysis")
+
+@router.get("/crop/{crop_id}/integrated-analysis")
 async def get_integrated_farm_analysis(
-    farm_id: str,
+    crop_id: int,
     db: Session = Depends(get_db)
 ):
     """
-    farm_id를 기반으로 DB에서 농가 정보(위치, 작물명, 파종일)를 조회한 뒤 분석을 수행합니다.
-    """ 
+    crop_id를 기반으로 작물 정보를 조회하고 통합 분석을 수행합니다.
+    현재는 테스트 사용자 기준으로 작물 소유권을 확인합니다.
+    """
     try:
-        # 1. DB에서 농장 정보 조회 
-        farm_info = db.query(Farm).filter(Farm.id == farm_id).first()
+        # 1. 테스트 사용자 조회
+        user = db.query(User).filter(
+            User.email == "test-user@local.dev"
+        ).first()
+
+        if not user:
+            raise HTTPException(
+                status_code=404,
+                detail="테스트 사용자를 찾을 수 없습니다."
+            )
+
+        # 2. 작물 조회 + 소유 농장 확인
+        crop = (
+            db.query(Crop)
+            .join(Farm, Crop.farmId == Farm.id)
+            .filter(
+                Crop.id == crop_id,
+                Farm.userId == user.id
+            )
+            .first()
+        )
+
+        if not crop:
+            raise HTTPException(
+                status_code=404,
+                detail="해당 작물을 찾을 수 없거나 접근 권한이 없습니다."
+            )
+
+        # 3. 소속 농장의 주소 조회
+        farm_info = db.query(Farm).filter(
+            Farm.id == crop.farmId
+        ).first()
+
         if not farm_info:
-            raise HTTPException(status_code=404, detail="해당 농장 정보를 찾을 수 없습니다.")   
+            raise HTTPException(
+                status_code=404,
+                detail="소속 농장 정보를 찾을 수 없습니다."
+            )
 
-        crop_name = farm_info.crop_name
+        # 4. 작물 정보 가져오기
+        crop_name = crop.name
         address = farm_info.address
-        plant_date = farm_info.plant_date
-        area_pyeong = farm_info.area_pyeong or 300.0
+        plant_date = crop.plantDate
 
-        # 2. CROP_TEMP_MASTER에서 작물 프로필 가져오기 없으면 default 사용)
-        crop_profile = CROP_TEMP_MASTER.get(crop_name, CROP_TEMP_MASTER["default"])
+        if not plant_date:
+            raise HTTPException(
+                status_code=400,
+                detail="해당 작물의 파종일이 등록되지 않았습니다."
+            )
 
-        base_temp = crop_profile["base_temp"]
-        target_gdd = crop_profile["target_temp"]
+        # 5. 작물별 온도 정보
+        crop_profile = CROP_TEMP_MASTER.get(
+            crop_name,
+            CROP_TEMP_MASTER["default"]
+        )
+
+        base_temp = (
+            crop.baseTemp
+            if crop.baseTemp is not None
+            else crop_profile["base_temp"]
+        )
+
+        target_gdd = (
+            crop.targetGdd
+            if crop.targetGdd is not None
+            else crop_profile["target_temp"]
+        )
+
         yield_per_pyeong = crop_profile["yield_per_pyeong"]
         category = crop_profile["category"]
 
-        # 3. 기상청 과거 ASOS 데이터 기반 적산온도(GDD) 계산 서비스 호출
+        # 6. 작물 재배 면적 확인
+        if crop.area is None or crop.area <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="해당 작물의 재배 면적을 등록해주세요."
+            )
+
+        area_pyeong = float(crop.area)
+
+        # 7. 기상청 과거 ASOS 데이터 기반 적산온도 계산
         harvest_analysis = await fetch_historical_gdd(
             address_str=address,
             plant_date=plant_date,
@@ -487,18 +591,27 @@ async def get_integrated_farm_analysis(
             target_gdd=target_gdd
         )
 
-        # 4. KAMIS 실시간 시세 예측 서비스 호출
-        market_prediction = await fetch_and_calculate_market_prediction(db, crop_name=crop_name)
+        # 8. KAMIS 실시간 시세 예측
+        market_prediction = await fetch_and_calculate_market_prediction(
+            db,
+            crop_name=crop_name
+        )
 
-        # 5. 예상 수확량 산출
-        expected_total_yield = round(area_pyeong * yield_per_pyeong, 1)
+        # 9. 예상 수확량 계산
+        expected_total_yield = round(
+            area_pyeong * yield_per_pyeong,
+            1
+        )
 
         return {
             "success": True,
+            "crop_id": crop.id,
+            "farm_id": crop.farmId,
             "crop_name": crop_name,
             "category": category,
             "address": address,
             "plant_date": plant_date,
+            "bloom_date": crop.bloomDate,
             "harvest_info": harvest_analysis,
             "yield_info": {
                 "cultivation_area_pyeong": area_pyeong,
@@ -508,5 +621,15 @@ async def get_integrated_farm_analysis(
             },
             "market_info": market_prediction
         }
+
+    except HTTPException:
+        raise
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        import traceback
+        print(f"통합 작물 분석 오류: {e}")
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )

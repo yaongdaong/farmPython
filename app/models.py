@@ -45,7 +45,7 @@ class Farm(Base):
 
 
 class Crop(Base):
-    __tablename__ = "Crop"
+    __tablename__ = "crop"
 
     id = Column(Integer, primary_key=True, index=True)
     farmId = Column("farmId", Integer, ForeignKey("farm.id"), nullable=False)
@@ -62,6 +62,7 @@ class Crop(Base):
     baseTemp = Column("baseTemp", Float, default=10.0, nullable=False)
     upperTemp = Column("upperTemp", Float, default=30.0, nullable=False)
     targetGdd = Column("targetGdd", Float, default=1500.0, nullable=False)
+    accumulatedTemp = Column("accumulatedTemp", Float, default=0.0, nullable=False)
     expectedYield = Column("expectedYield", Float, nullable=True)
     plantDate = Column("plantDate", DateTime(timezone=True), nullable=True)
     bloomDate = Column("bloomDate", DateTime(timezone=True), nullable=True)
@@ -78,7 +79,7 @@ class CropStageGdd(Base):
     __tablename__ = "crop_stage_gdds"
 
     id = Column(Integer, primary_key=True, index=True)
-    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=False)
+    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=False)
     stageName = Column("stageName", String, nullable=False)
     targetGdd = Column("targetGdd", Float, nullable=False)
 
@@ -89,8 +90,8 @@ class UserCropLog(Base):
     __tablename__ = "user_crop_logs"
 
     id = Column(Integer, primary_key=True, index=True)
-    userId = Column("userId", Integer, nullable=False, default=1)
-    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=False)
+    userId = Column("userId", String, ForeignKey("users.id"), nullable=False)
+    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=False)
     lastEventType = Column("lastEventType", String, default="PLANTED")
     lastEventDate = Column("lastEventDate", Date, nullable=False)
     accumulatedGddSinceEvent = Column("accumulatedGddSinceEvent", Float, default=0.0)
@@ -98,6 +99,7 @@ class UserCropLog(Base):
     updatedAt = Column("updatedAt", DateTime(timezone=True), default=datetime.utcnow)
 
     crop = relationship("Crop", back_populates="logs")
+    user = relationship("User")
 
 
 class FarmLog(Base):
@@ -105,7 +107,7 @@ class FarmLog(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     farmId = Column("farmId", Integer, ForeignKey("farm.id"), nullable=True)
-    cropId = Column("cropId", Integer, ForeignKey("Crop.id"), nullable=True)
+    cropId = Column("cropId", Integer, ForeignKey("crop.id"), nullable=True)
     date = Column("date", DateTime(timezone=True), nullable=False)
     growthStage = Column("growthStage", String, nullable=False)
     workType = Column("workType", String, nullable=False)
@@ -116,7 +118,7 @@ class FarmLog(Base):
 
     farm = relationship("Farm", back_populates="farmLogs")
     crop = relationship("Crop", back_populates="farmLogs")
-    accountItems = relationship("AccountItem", back_populates="logEntry", cascade="all, delete-orphan")
+    accountItems = relationship("AccountItem", back_populates="farmLog", cascade="all, delete-orphan")
 
 
 class AccountItem(Base):
@@ -128,9 +130,9 @@ class AccountItem(Base):
     item = Column("item", String, nullable=False)
     quantity = Column("quantity", String, nullable=False)
     amount = Column("amount", Integer, nullable=False)
-    logEntryId = Column("logEntryId", Integer, ForeignKey("farmLog.id", ondelete="CASCADE"), nullable=False)
+    farmLogId = Column("farmLogId", Integer, ForeignKey("farmLog.id", ondelete="CASCADE"), nullable=False)
 
-    logEntry = relationship("FarmLog", back_populates="accountItems")
+    farmLog = relationship("FarmLog", back_populates="accountItems")
 
 
 class Prediction(Base):

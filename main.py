@@ -3,7 +3,7 @@
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import farm_router, weather_router, analysis_router, sms_router
+from app.routers import farm_router, weather_router, analysis_router, sms_router, auth_router
 from app.database import Base, engine
 
 app = FastAPI(title="Smart Farm Analysis & Harvest Predictor API")
@@ -22,6 +22,7 @@ app.include_router(farm_router.router)
 app.include_router(weather_router.router)
 app.include_router(analysis_router.router)
 app.include_router(sms_router.router)
+app.include_router(auth_router.router)
 
 if __name__ == "__main__":
     import uvicorn
