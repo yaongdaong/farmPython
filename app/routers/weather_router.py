@@ -19,6 +19,20 @@ async def get_current_weather(req: WeatherRequest):
         solHours=0.0,
     )
 
+@router.post("/grid-coords")
+async def get_farm_grid_coords(req:WeatherRequest):
+    """
+    농장 주소를 받아 기상청 격자 좌표를 반환합니다.
+    """
+    nx, ny, region_name = get_grid_coords(req.address_str)
+
+    return {
+        "success": True,
+        "gridX": nx,
+        "gridY": ny,
+        "regionName": region_name
+    }
+
 @router.get("/weather/hazards")
 async def get_weather_hazards(sigungu: str = Query("부산 수영구", description="대상 지역 시군구")):
     """

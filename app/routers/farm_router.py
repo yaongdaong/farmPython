@@ -130,8 +130,8 @@ async def harvest_schedule(payload: HarvestScheduleRequest, db: Session = Depend
             cropName=payload.cropName,
             harvestDate=parsed_harvest_date,
             expectedKg=payload.expectedKg,
-            expectedRevenue=payload.expectedRevenue,
-            popupLinked=True,
+           expectedRevenue=payload.expectedRevenue,
+             popupLinked=True,
             smsSent=True
         )
 

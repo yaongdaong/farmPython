@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Query, Header
 from sqlalchemy.orm import Session
 from typing import List
 from sqlalchemy import text
@@ -18,8 +18,7 @@ from app.config import CROP_TEMP_MASTER
 from app.schemas.crop import CropAnalysisRequest, CropAnalysisResponse, WeatherInfo, NotificationTrigger
 from app.services.weather_service import get_grid_coords, fetch_weather_data, fetch_historical_gdd
 from app.services.weather_service import WeatherService
-from app.services.ai_service import fetch_and_calculate_market_prediction, predictor, pest_predictor, fetch_and_calculate_market_prediction
-
+from app.services.ai_service import fetch_and_calculate_market_prediction, predictor, pest_predictor
 logger = logging.getLogger("farm_analytics")
 router = APIRouter(prefix="/api", tags=["Analysis"])
 
@@ -167,7 +166,9 @@ async def analyze_crop(req: CropAnalysisRequest):
             base_temp=base_temp,
             target_gdd=target_temp,
             buffer_days=buffer_days,
-            crop_category=crop_category
+            crop_category=crop_category,
+            grid_x=nx,
+            grid_y=ny
         )
         past_acc_temp = gdd_result["current_accumulated_temp"]
         env_delay_days = gdd_result["environmental_delay_days"]
@@ -496,6 +497,7 @@ async def analyze_weather_hazards(sigungu: str = "부산 수영구"):
 @router.get("/crop/{crop_id}/integrated-analysis")
 async def get_integrated_farm_analysis(
     crop_id: int,
+    user_id: str = Header(..., alias="X-User-Id"),
     db: Session = Depends(get_db)
 ):
     """
@@ -503,17 +505,20 @@ async def get_integrated_farm_analysis(
     현재는 테스트 사용자 기준으로 작물 소유권을 확인합니다.
     """
     try:
-        # 1. 테스트 사용자 조회
+        # 1. 실제 로그인 사용자 조회
         user = db.query(User).filter(
-            User.email == "test-user@local.dev"
+            User.id == user_id
         ).first()
 
         if not user:
             raise HTTPException(
                 status_code=404,
-                detail="테스트 사용자를 찾을 수 없습니다."
+                detail="로그인 사용자를 찾을 수 없습니다."
             )
 
+        print("통합 분석 요청 사용자 ID:", user.id)
+        print("통합 분석 요청 작물 ID:", crop_id)
+        
         # 2. 작물 조회 + 소유 농장 확인
         crop = (
             db.query(Crop)
@@ -584,11 +589,21 @@ async def get_integrated_farm_analysis(
         area_pyeong = float(crop.area)
 
         # 7. 기상청 과거 ASOS 데이터 기반 적산온도 계산
+        print("농장 주소:", address)
+        print("DB 저장 gridX:", farm_info.gridX)
+        print("DB 저장 gridY:", farm_info.gridY)
+        grid_x, grid_y, region_name = get_grid_coords(address)
+
+        print("주소 기반 지역:", region_name)
+        print("주소 기반 격자 좌표:", grid_x, grid_y)
+
         harvest_analysis = await fetch_historical_gdd(
             address_str=address,
             plant_date=plant_date,
             base_temp=base_temp,
-            target_gdd=target_gdd
+            target_gdd=target_gdd,
+            grid_x=grid_x,
+            grid_y=grid_y
         )
 
         # 8. KAMIS 실시간 시세 예측
