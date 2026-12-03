@@ -16,7 +16,8 @@ async def main():
 
     print("지역:", region)
     print("격자 좌표:", nx, ny)
-
+    print("전체 주소:", get_grid_coords("전북특별자치도 전주시"))
+    print("시군구:", get_grid_coords("전주시"))
     # 날짜별 미래 기온 조회
     forecast = await WeatherService.fetch_daily_forecast_temps(
         nx,

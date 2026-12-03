@@ -57,7 +57,15 @@ class Crop(Base):
     stage = Column("stage", String, nullable=True)
     facilityType = Column("facilityType", String, nullable=True)
     currentGdd = Column("currentGdd", Integer, nullable=True)
-    
+
+    # 재배 방식
+    cultivationMethod = Column(
+        "cultivationMethod",
+        String,
+        default="DIRECT_SEEDING",
+        nullable=False
+    )
+
     # Gdd 및 예측 필드 
     baseTemp = Column("baseTemp", Float, default=10.0, nullable=False)
     upperTemp = Column("upperTemp", Float, default=30.0, nullable=False)
@@ -65,6 +73,7 @@ class Crop(Base):
     accumulatedTemp = Column("accumulatedTemp", Float, default=0.0, nullable=False)
     expectedYield = Column("expectedYield", Float, nullable=True)
     plantDate = Column("plantDate", DateTime(timezone=True), nullable=True)
+    transplantDate = Column("transplantDate", DateTime(timezone=True), nullable=True)
     bloomDate = Column("bloomDate", DateTime(timezone=True), nullable=True)
     harvestDate = Column("harvestDate", DateTime(timezone=True), nullable=True)
     createdAt = Column("createdAt", DateTime(timezone=True), default=datetime.utcnow)

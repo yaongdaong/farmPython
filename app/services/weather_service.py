@@ -180,42 +180,78 @@ def get_nearest_asos_station(grid_x, grid_y):
     return nearest_station["id"]
 
 
+
 def get_grid_coords(address_str: str) -> tuple[int, int, str]:
     print("🔥 get_grid_coords 함수 실행됨!")
     """지역 문자열을 기상청 격자 X, Y 좌표로 변환합니다."""
-    default_nx, default_ny, default_name = 60, 127, "지정 지역"
+
     if not address_str or df_grid is None:
-        return default_nx, default_ny, default_name
+        raise ValueError("지역 주소가 없거나 기상청 격자 데이터가 로드되지 않았습니다.")
 
     tokens = address_str.split()
+
     sido = tokens[0] if len(tokens) > 0 else ""
-    sigg = tokens[1] if len(tokens) > 1 else sido
+    sigg = tokens[1] if len(tokens) > 1 else ""
     dong = tokens[2] if len(tokens) > 2 else ""
 
+    # 1. 전체 주소(시도 + 시군구 + 읍면동) 검색
     matched = None
+
     if sido and sigg and dong:
-        matched = df_grid[df_grid["1단계"].str.contains(sido, na=False) & 
-                          df_grid["2단계"].str.contains(sigg, na=False) & 
-                          df_grid["3단계"].str.contains(dong, na=False)]
+        matched = df_grid[
+            df_grid["1단계"].astype(str).str.contains(sido, na=False, regex=False) &
+            df_grid["2단계"].astype(str).str.contains(sigg, na=False, regex=False) &
+            df_grid["3단계"].astype(str).str.contains(dong, na=False, regex=False)
+        ]
+
+    # 2. 시도 + 시군구 검색
     if (matched is None or matched.empty) and sido and sigg:
-        matched = df_grid[df_grid["1단계"].str.contains(sido, na=False) & 
-                          df_grid["2단계"].str.contains(sigg, na=False)]
+        matched = df_grid[
+            df_grid["1단계"].astype(str).str.contains(sido, na=False, regex=False) &
+            df_grid["2단계"].astype(str).str.contains(sigg, na=False, regex=False)
+        ]
+
+    # 3. 시군구만 입력된 경우
+    if (matched is None or matched.empty) and len(tokens) == 1:
+        region = tokens[0]
+
+        matched = df_grid[
+            df_grid["2단계"].astype(str).str.contains(
+                region, na=False, regex=False
+            )
+        ]
+
+    # 4. 시도만 입력된 경우
     if (matched is None or matched.empty) and sido:
-        matched = df_grid[df_grid["1단계"].str.contains(sido, na=False)]
+        matched = df_grid[
+            df_grid["1단계"].astype(str).str.contains(
+                sido, na=False, regex=False
+            )
+        ]
 
     print("검색 시도 지역:", sido, sigg)
     print("검색된 행 개수:", len(matched) if matched is not None else 0)
 
+    if matched is None or matched.empty:
+        raise ValueError(f"기상청 격자 좌표를 찾을 수 없습니다: {address_str}")
 
-    if matched is not None and not matched.empty:
-        print("검색된 지역 개수:", len(matched))
-        print(matched[["1단계","2단계","3단계","격자 X","격자 Y"]].head(10).to_string(index=False))
-        row = matched.iloc[0]
-        print("최종 선택 지역:", row["1단계"], row["2단계"], row["3단계"])
-        print("최종 격자 좌표:", row["격자 X"], row["격자 Y"])
-        return int(row["격자 X"]), int(row["격자 Y"]), (sigg if sigg else sido)
+    print("검색된 지역 개수:", len(matched))
 
-    return 60, 127, "지정 지역"
+    # 여러 읍면동이 검색되면 가장 많이 사용되는 좌표 선택
+    coordinate_counts = (
+        matched.groupby(["격자 X", "격자 Y"])
+        .size()
+        .sort_values(ascending=False)
+    )
+
+    nx, ny = coordinate_counts.index[0]
+
+    print("최종 격자 좌표:", nx, ny)
+
+    region_name = sigg if sigg else sido
+
+    return int(nx), int(ny), region_name
+
 
 def get_ultrasrt_datetime():
     now = datetime.now()
@@ -532,7 +568,7 @@ class WeatherService:
 
         return result
 
-
+    
 
 
     @staticmethod
@@ -551,14 +587,44 @@ class WeatherService:
         GDD 누적 및 날씨 스트레스에 따른 수확 지연일(delay_days)을 동적으로 반영합니다.
         """
         
-    # plant_date가 문자열인지 날짜 객체인지 확인
-        if isinstance(plant_date, str):
-            start_dt = plant_date.replace("-", "")[:8]
-        else:
-            start_dt = plant_date.strftime("%Y%m%d")
 
-        # 전날까지만 조회
-        end_dt = (datetime.now() - timedelta(days=1)).strftime("%Y%m%d")
+        # plant_date가 문자열인지 날짜 객체인지 확인
+        if isinstance(plant_date, str):
+            start_date = datetime.strptime(
+                plant_date[:10],
+                "%Y-%m-%d"
+            ).date()
+        else:
+            start_date = plant_date.date() if isinstance(
+                plant_date, datetime
+            ) else plant_date
+
+        today = datetime.now().date()
+        yesterday = today - timedelta(days=1)
+
+        start_dt = start_date.strftime("%Y%m%d")
+        end_dt = yesterday.strftime("%Y%m%d")
+
+        # 재배 시작일이 미래라면 과거 기상 데이터 조회하지 않음
+        if start_date > today:
+            print("아직 재배 시작 전입니다.")
+            print("GDD 계산 시작 예정일:", start_date)
+
+            return {
+                "current_accumulated_temp": 0.0,
+                "target_accumulated_temp": target_gdd,
+                "progress_percent": 0.0,
+                "environmental_delay_days": 0,
+                "estimated_harvest_date": "재배 시작 전",
+                "harvest_window": "재배 시작일 이후 예측 가능",
+                "buffer_days": buffer_days,
+                "status_message": (
+                    f"재배 시작 예정일은 {start_date.strftime('%Y-%m-%d')}입니다. "
+                    "재배 시작 후 기상 데이터를 수집하여 수확일을 예측합니다."
+                ),
+                "projected_accumulated_temp": 0.0,
+                "forecast_used_days": 0,
+            }
 
         print("농장 주소:", address_str)
         print("전달받은 grid_x:", grid_x)
@@ -595,6 +661,8 @@ class WeatherService:
 
         total_gdd = 0.0
         daily_gdds = []
+        historical_estimated_date = None
+        historical_delay_days = None
         delay_days = 0
         consecutive_rain_days = 0
 
@@ -624,7 +692,7 @@ class WeatherService:
 
                 # 응답 데이터 추출
                 items = body.get("items", {}).get("item", [])
-
+                
                 if isinstance(items, dict):
                     items = [items]
 
@@ -642,6 +710,9 @@ class WeatherService:
                     except (ValueError, TypeError):
                         return None
 
+                # ASOS 데이터를 날짜순으로 정렬
+                items = sorted(items, key=lambda x: x.get("tm", ""))
+
                 # 실제 적산온도 및 환경 스트레스 계산
                 for record in items:
                     avg_ta = safe_float(record.get("avgTa"))
@@ -652,7 +723,14 @@ class WeatherService:
                     if avg_ta is not None:
                         effective_temp = max(0.0, avg_ta - base_temp)
                         total_gdd += effective_temp
-                        daily_gdds.append(effective_temp)
+
+                        daily_gdds.append({
+                            "date": record.get("tm"),
+                            "gdd": effective_temp,
+                            "accumulated_gdd": total_gdd
+                        })
+
+                       
 
                     rain = sum_rn if sum_rn is not None else 0.0
 
@@ -683,6 +761,18 @@ class WeatherService:
                     else:
                         consecutive_rain_days = 0
 
+                    # 목표 GDD 최초 도달일과 해당 날짜까지의 환경 지연 기록
+                    if (
+                        historical_estimated_date is None
+                        and total_gdd >= target_gdd
+                    ):
+                        historical_estimated_date = datetime.strptime(
+                            record.get("tm"),
+                            "%Y-%m-%d"
+                        )
+
+                        historical_delay_days = delay_days
+
                 print(f"실제 누적 적산온도: {total_gdd}")
                 print(f"계산된 일별 데이터 개수: {len(daily_gdds)}")
                 print(f"환경 지연 일수: {delay_days}")
@@ -694,38 +784,273 @@ class WeatherService:
                 ) from e
 
 
-        # 3. 목표 대비 진척도(%) 산출
-        progress_percent = min(round((total_gdd / target_gdd) * 100, 1), 100.0)
+        
+        # ==========================================
+        # 3. 과거 실제 GDD 진척도 계산
+        # ==========================================
 
-        # 4. 잔여 적산온도 및 최근 기온 속도 기반 D-day 역산
+        # 과거 실제 기상 데이터에서 이미 목표 GDD에 도달한 경우
+        if historical_estimated_date is not None:
+
+            progress_percent = 100.0
+
+            estimated_date = historical_estimated_date
+
+            start_window = estimated_date - timedelta(
+                days=buffer_days
+            )
+
+            end_window = estimated_date + timedelta(
+                days=buffer_days
+            )
+
+            estimated_harvest_date = estimated_date.strftime(
+                "%Y년 %m월 %d일"
+            )
+
+            harvest_window = (
+                f"{start_window.strftime('%m월 %d일')} ~ "
+                f"{end_window.strftime('%m월 %d일')}"
+            )
+
+            status_message = (
+                "실제 관측 기상 데이터 기준 목표 GDD 도달"
+            )
+
+            print("실제 목표 GDD 도달일:", estimated_harvest_date)
+
+            return {
+                "current_accumulated_temp": round(total_gdd, 1),
+                "target_accumulated_temp": target_gdd,
+                "progress_percent": progress_percent,
+                "environmental_delay_days": (
+                    historical_delay_days
+                    if historical_delay_days is not None
+                    else delay_days
+                ),
+                "estimated_harvest_date": estimated_harvest_date,
+                "harvest_window": harvest_window,
+                "buffer_days": buffer_days,
+                "status_message": status_message,
+                "projected_accumulated_temp": round(total_gdd, 1),
+                "forecast_used_days": 0,
+            }
+        
+        if target_gdd <= 0:
+            raise ValueError("target_gdd는 0보다 커야 합니다.")
+
+        progress_percent = min(
+            round((total_gdd / target_gdd) * 100, 1),
+            100.0
+        )
+
         remaining_gdd = max(0.0, target_gdd - total_gdd)
-        recent_gdds = daily_gdds[-7:] if len(daily_gdds) >= 7 else daily_gdds
-        avg_daily_gdd = (sum(recent_gdds) / len(recent_gdds)) if recent_gdds else 10.0
-        if avg_daily_gdd <= 0:
-            avg_daily_gdd = 5.0
 
-        base_remaining_days = int(remaining_gdd / avg_daily_gdd) if avg_daily_gdd > 0 else 10
-        
-        # 🌟 핵심: 온도 기반 잔여일에 환경 스트레스로 인한 지연일(delay_days)을 최종 합산!
-        total_remaining_days = base_remaining_days + delay_days
-        
-        # 5. 최종 수확일 및 적기 범위(Window) 산출
-        today = datetime.now()
-        estimated_date = today + timedelta(days=total_remaining_days)
-        
-        start_window = estimated_date - timedelta(days=buffer_days)
-        end_window = estimated_date + timedelta(days=buffer_days)
+        # ==========================================
+        # 4. 미래 기상청 예보 조회
+        # ==========================================
+
+        forecast_data = await WeatherService.fetch_daily_forecast_temps(
+            grid_x,
+            grid_y
+        )
+
+        projected_gdd = total_gdd
+        estimated_date = None
+        forecast_used_days = 0
+        last_forecast_date = None
+
+        # ==========================================
+        # 5. 날짜별 미래 GDD 누적
+        # ==========================================
+
+        for forecast_date, weather in sorted(forecast_data.items()):
+
+            # 불완전한 날짜별 예보는 계산에서 제외
+            if not weather.get("is_complete", False):
+                print(
+                    f"예보 제외: {forecast_date} "
+                    f"(기온 표본 부족)"
+                )
+                continue
+
+            avg_temp = weather.get("avg_temp")
+
+            if avg_temp is None:
+                continue
+
+            # 작물 기준온도보다 높은 부분만 GDD로 계산
+            daily_gdd = max(
+                0.0,
+                float(avg_temp) - base_temp
+            )
+
+            projected_gdd += daily_gdd
+            forecast_used_days += 1
+            last_forecast_date = datetime.strptime(
+                forecast_date,
+                "%Y-%m-%d"
+            ).date()
+
+            print(
+                f"미래 GDD: {forecast_date} "
+                f"평균기온={avg_temp}℃ "
+                f"일일GDD={daily_gdd:.1f} "
+                f"누적GDD={projected_gdd:.1f}"
+            )
+
+            # 목표 GDD 도달 여부 확인
+            if projected_gdd >= target_gdd:
+                estimated_date = datetime.strptime(
+                    forecast_date,
+                    "%Y-%m-%d"
+                )
+                break
+
+        # ==========================================
+        # 6. 장기 GDD 예측
+        # ==========================================
+
+        prediction_type = "단기예보"
+
+        if estimated_date is None:
+
+            print("단기예보 이후 장기 기온 통계 분석 시작")
+
+            # 단기예보 마지막 날짜 다음 날부터 예측
+            base_date = (
+                last_forecast_date
+                if last_forecast_date is not None
+                else datetime.now().date()
+            )
+
+            next_date = base_date + timedelta(days=1)
+
+            # 최근 5년간 ASOS 같은 날짜의 평균기온 조회
+            historical_avg_temps = (
+                await WeatherService.fetch_asos_historical_avg_temps(
+                    stn_id=stn_id,
+                    years=5
+                )
+            )
+
+            long_term_used_days = 0
+
+            for day in range(365):
+
+                target_date = next_date + timedelta(days=day)
+
+                month_day = target_date.strftime("%m-%d")
+
+                avg_temp = historical_avg_temps.get(month_day)
+
+                if avg_temp is None:
+                    continue
+
+                daily_gdd = max(
+                    0.0,
+                    float(avg_temp) - base_temp
+                )
+
+                projected_gdd += daily_gdd
+                long_term_used_days += 1
+
+                print(
+                    f"장기 통계 GDD: {target_date}"
+                    f"평균기온={avg_temp}"
+                    f"일일GDD={daily_gdd:.1f}"
+                    f"누적GDD={projected_gdd:.1f}"
+                )
+
+                if projected_gdd >= target_gdd:
+                    estimated_date = datetime.combine(
+                        target_date,
+                        datetime.min.time()
+                    )
+
+                    prediction_type = "과거 5년 평균기온 통계 기반"
+
+                    break
+
+                print(
+                    "장기 통계 사용 일수",
+                    long_term_used_days
+                )
+
+        # ==========================================
+        # 7. 수확 예정일 및 수확 가능 범위
+        # ==========================================
+        if estimated_date is not None:
+
+            start_window = estimated_date - timedelta(
+                days=buffer_days
+            )
+
+            end_window = estimated_date + timedelta(
+                days=buffer_days
+            )
+
+            estimated_harvest_date = estimated_date.strftime(
+                "%Y년 %m년 %d일"
+            )
+
+            harvest_window = ()
+
+            start_window = estimated_date - timedelta(
+                days=buffer_days
+            )
+
+            end_window = estimated_date + timedelta(
+                days=buffer_days
+            )
+
+            estimated_harvest_date = estimated_date.strftime(
+                "%Y년 %m월 %d일"
+            )
+
+            harvest_window = (
+                f"{start_window.strftime('%m월 %d일')} ~ "
+                f"{end_window.strftime('%m월 %d일')}"
+            )
+
+            status_message = (
+                "기상청 단기예보 기반 목표 GDD 도달 예상"
+            )
+
+        else:
+            # 단기예보 기간 안에 목표 GDD에 도달하지 못한 경우
+            estimated_harvest_date = (
+                "단기예보 범위 내 수확일 예측 불가"
+            )
+
+            harvest_window = (
+                "기후 평년 자료 연동 후 예측 가능"
+            )
+
+            status_message = (
+                "현재 단기예보 기간 안에는 목표 GDD에 "
+                "도달하지 않습니다. 장기 기후자료 분석이 필요합니다."
+            )
+
+        print("과거 누적 GDD:", round(total_gdd, 1))
+        print("미래 예측 누적 GDD:", round(projected_gdd, 1))
+        print("목표 GDD:", target_gdd)
+        print("미래 예보 사용 일수:", forecast_used_days)
+        print("수확 예상일:", estimated_harvest_date)
 
         return {
             "current_accumulated_temp": round(total_gdd, 1),
             "target_accumulated_temp": target_gdd,
             "progress_percent": progress_percent,
-            "environmental_delay_days": delay_days, # 기상 악화로 연기된 일수
-            "estimated_harvest_date": estimated_date.strftime("%Y년 %m월 %d일"),
-            "harvest_window": f"{start_window.strftime('%m월 %d일')} ~ {end_window.strftime('%m월 %d일')}",
+            "environmental_delay_days": delay_days,
+            "estimated_harvest_date": estimated_harvest_date,
+            "harvest_window": harvest_window,
             "buffer_days": buffer_days,
-            "status_message": f"장마/일조 부족 영향으로 수확일이 {delay_days}일 연기되었습니다." if delay_days > 0 else "정상 생육 진행 중"
+            "status_message": status_message,
+            "projected_accumulated_temp": round(projected_gdd, 1),
+            "forecast_used_days": forecast_used_days,
         }
+
 
 
     @staticmethod

@@ -254,17 +254,25 @@ def _extract_kamis_items(payload: dict) -> list[dict]:
 
     return []
 
-
 async def fetch_and_calculate_market_prediction(
     db: Session, crop_name: Optional[str] = None
 ) -> dict:
     """
-    공공데이터포털 KAMIS 최근일자 도,소매가격정보 API(B552845/recent/price)를 연동하여
-    실시간 가격, 1일 전/1주일 전 시세 추이를 바탕으로 AI 최고가 및 출하 적기를 동적으로 예측합니다.
+    KAMIS 일별 도매가격 API를 이용해
+    토마토 중품의 실제 가격 데이터를 수집하고
+    최신 가격 및 과거 가격 변동을 계산한다.
+
+    현재 단계에서는 미래 가격을 임의로 예측하지 않는다.
     """
+
+    # --------------------------------------------------
+    # 1. 분석할 작물 확인
+    # --------------------------------------------------
     resolved_crop_name = (crop_name or "").strip()
+
     if not resolved_crop_name:
         latest_crop = db.query(Crop).order_by(Crop.id.desc()).first()
+
         if latest_crop and getattr(latest_crop, "name", None):
             resolved_crop_name = str(latest_crop.name).strip()
 
@@ -272,138 +280,305 @@ async def fetch_and_calculate_market_prediction(
         return {
             "success": False,
             "crop_name": None,
-            "recommended_timing": "분석할 작물 정보가 없어 실시간 KAMIS 시세를 조회할 수 없습니다.",
+            "recommended_timing": "분석할 작물 정보가 없습니다.",
             "immediate_sell_price": 0,
             "stored_sell_price": 0,
             "current_price": None,
-            "unit": None,
-            "market_name": "KAMIS 공공데이터 도매시장 평균",
+            "unit": "원/kg",
+            "market_name": "전국 주요 도매시장",
             "advice": "작물 정보 없음",
-            "description": "분석할 작물 정보가 없어 시세 예측을 수행할 수 없습니다.",
+            "description": "분석할 작물 정보가 없습니다.",
             "peak_price": None,
             "next_week_price": None,
             "diff_percent": 0.0,
             "optimal_date": "확인 불가",
         }
 
-    url = "https://apis.data.go.kr/B552845/recent/price"
-    params = {
-        "serviceKey": SERVICE_KEY,
-        "returnType": "json",
-        "pageNo": "1",
-        "numOfRows": "100",
+    # --------------------------------------------------
+    # 2. 작물별 KAMIS 표준 코드
+    # --------------------------------------------------
+    crop_codes = {
+        "토마토": {
+            "se_cd": "02",       # 중도매
+            "ctgry_cd": "200",   # 채소류
+            "item_cd": "225",    # 토마토
+            "vrty_cd": "00",     # 토마토
+            "grd_cd": "05",      # 중품
+        }
     }
 
-    current_price: Optional[int] = None
-    day_before_price: Optional[int] = None
-    week_before_price: Optional[int] = None
-    matched_item_name: str = resolved_crop_name
-    unit: Optional[str] = None
+    codes = crop_codes.get(resolved_crop_name)
 
-    # 1. 실시간 시세 API 호출 (통신 영역만 try/except로 처리)
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url, params=params)
-            if response.status_code == 200:
-                data = response.json()
-                items = _extract_kamis_items(data)
-
-                matched = next(
-                    (
-                        item
-                        for item in items
-                        if resolved_crop_name in str(item.get("item_nm", ""))
-                    ),
-                    None,
-                )
-
-                if matched:
-                    matched_item_name = str(
-                        matched.get("item_nm") or resolved_crop_name
-                    ).strip()
-                    raw_unit = matched.get("unit")
-                    unit = str(raw_unit).strip() if raw_unit else None
-
-                    current_price = _parse_price(matched.get("exmn_dd_prc"))
-                    day_before_price = _parse_price(matched.get("dd1_bfr_prc"))
-                    week_before_price = _parse_price(matched.get("ww1_bfr_prc"))
-                else:
-                    logger.warning(
-                        f"⚠️ KAMIS API에서 '{resolved_crop_name}'에 대한 실시간 데이터를 찾지 못했습니다."
-                    )
-    except Exception as e:
-        logger.error(f"KAMIS API 연동 중 에러 발생: {str(e)}")
-
-    # 실시간 현재가가 없는 경우 임의 단가 대신 0 및 안내 반환
-    if current_price is None:
+    if not codes:
         return {
             "success": False,
-            "crop_name": matched_item_name,
-            "recommended_timing": f"KAMIS에서 '{matched_item_name}' 실시간 시세 데이터를 불러오지 못했습니다.",
+            "crop_name": resolved_crop_name,
+            "recommended_timing": "등록된 KAMIS 품목 코드가 없습니다.",
             "immediate_sell_price": 0,
             "stored_sell_price": 0,
             "current_price": None,
-            "unit": unit,
-            "market_name": "KAMIS 공공데이터 도매시장 평균",
-            "advice": "시세 데이터 미수신",
-            "description": f"'{matched_item_name}'의 실시간 도매 시세 데이터가 없어 출하 시세를 계산할 수 없습니다.",
+            "unit": "원/kg",
+            "market_name": "전국 주요 도매시장",
+            "advice": "품목 코드 미등록",
+            "description": f"'{resolved_crop_name}'의 KAMIS 코드를 등록해야 합니다.",
             "peak_price": None,
             "next_week_price": None,
             "diff_percent": 0.0,
-            "optimal_date": "시세 확인 후 결정",
+            "optimal_date": "확인 불가",
         }
 
-    # 2. 1일 전 대비 동적 등락률(%) 계산
-    if day_before_price is not None and day_before_price > 0:
+    # --------------------------------------------------
+    # 3. 조회 기간 설정: 최근 1년
+    # --------------------------------------------------
+    today = date.today()
+    start_date = today - timedelta(days=365)
+
+    url = "https://apis.data.go.kr/B552845/perDay/price"
+
+    num_of_rows = 1000
+    page_no = 1
+    all_items = []
+
+    # --------------------------------------------------
+    # 4. KAMIS 일별 가격 API 호출
+    # --------------------------------------------------
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+
+            while True:
+
+                params = {
+                    "serviceKey": SERVICE_KEY,
+                    "returnType": "json",
+                    "pageNo": str(page_no),
+                    "numOfRows": str(num_of_rows),
+
+                    "cond[exmn_ymd::GTE]": start_date.strftime("%Y%m%d"),
+                    "cond[exmn_ymd::LTE]": today.strftime("%Y%m%d"),
+
+                    "cond[se_cd::EQ]": codes["se_cd"],
+                    "cond[ctgry_cd::EQ]": codes["ctgry_cd"],
+                    "cond[item_cd::EQ]": codes["item_cd"],
+                    "cond[vrty_cd::EQ]": codes["vrty_cd"],
+                    "cond[grd_cd::EQ]": codes["grd_cd"],
+                }
+
+                response = await client.get(url, params=params)
+                response.raise_for_status()
+
+                data = response.json()
+
+                # API 응답 구조 확인
+                body = (
+                    data.get("response", {}).get("body", {})
+                    or data.get("body", {})
+                )
+
+                items = body.get("items", {}).get("item", [])
+
+                if isinstance(items, dict):
+                    items = [items]
+
+                if not items:
+                    break
+
+                all_items.extend(items)
+
+                total_count = int(body.get("totalCount", 0))
+
+                logger.info(
+                    f"KAMIS 가격 데이터 수집: "
+                    f"{page_no}페이지 / {len(all_items)}건"
+                )
+
+                if total_count == 0 or len(all_items) >= total_count:
+                    break
+
+                page_no += 1
+
+    except Exception as e:
+        logger.error(f"KAMIS 일별 가격 API 오류: {str(e)}")
+
+        return {
+            "success": False,
+            "crop_name": resolved_crop_name,
+            "recommended_timing": "KAMIS 가격 데이터를 가져오지 못했습니다.",
+            "immediate_sell_price": 0,
+            "stored_sell_price": 0,
+            "current_price": None,
+            "unit": "원/kg",
+            "market_name": "전국 주요 도매시장",
+            "advice": "API 통신 오류",
+            "description": str(e),
+            "peak_price": None,
+            "next_week_price": None,
+            "diff_percent": 0.0,
+            "optimal_date": "확인 불가",
+        }
+
+    # --------------------------------------------------
+    # 5. 날짜별 kg 환산가격 정리
+    # --------------------------------------------------
+    daily_prices = {}
+
+    for item in all_items:
+
+        # 중품 데이터만 사용
+        if str(item.get("grd_cd", "")).strip() != codes["grd_cd"]:
+            continue
+
+        raw_date = item.get("exmn_ymd")
+        raw_price = item.get("exmn_dd_cnvs_prc")
+
+        if not raw_date or raw_price is None:
+            continue
+
+        try:
+            price = _parse_price(raw_price)
+
+            if price is None or price <= 0:
+                continue
+
+            # 조사일자 형식 정리
+            price_date = date.fromisoformat(
+                str(raw_date).replace("/", "-")[:10]
+            )
+
+            daily_prices.setdefault(price_date, []).append(price)
+
+        except (ValueError, TypeError):
+            continue
+
+    # --------------------------------------------------
+    # 6. 가격 데이터 존재 여부 확인
+    # --------------------------------------------------
+    if not daily_prices:
+        return {
+            "success": False,
+            "crop_name": resolved_crop_name,
+            "recommended_timing": "해당 등급의 가격 데이터가 없습니다.",
+            "immediate_sell_price": 0,
+            "stored_sell_price": 0,
+            "current_price": None,
+            "unit": "원/kg",
+            "market_name": "전국 주요 도매시장",
+            "advice": "가격 데이터 없음",
+            "description": "조회 기간 내 토마토 중품 가격 데이터가 없습니다.",
+            "peak_price": None,
+            "next_week_price": None,
+            "diff_percent": 0.0,
+            "optimal_date": "확인 불가",
+        }
+
+    # --------------------------------------------------
+    # 7. 같은 날짜의 전국 주요 시장 평균 계산
+    # --------------------------------------------------
+    daily_averages = {
+        price_date: round(sum(prices) / len(prices))
+        for price_date, prices in daily_prices.items()
+    }
+
+    latest_date = max(daily_averages.keys())
+    current_price = daily_averages[latest_date]
+
+    # --------------------------------------------------
+    # 8. 이전 조사일 가격 계산
+    # --------------------------------------------------
+    previous_dates = sorted(
+        [d for d in daily_averages if d < latest_date]
+    )
+
+    day_before_price = None
+
+    if previous_dates:
+        day_before_price = daily_averages[previous_dates[-1]]
+
+    # --------------------------------------------------
+    # 9. 약 7일 전 가격 계산
+    # --------------------------------------------------
+    target_week_date = latest_date - timedelta(days=7)
+
+    week_dates = [
+        d for d in daily_averages
+        if d <= target_week_date
+    ]
+
+    week_before_price = None
+
+    if week_dates:
+        nearest_week_date = max(week_dates)
+
+        # 너무 오래된 데이터는 7일 전 가격으로 사용하지 않음
+        if (target_week_date - nearest_week_date).days <= 3:
+            week_before_price = daily_averages[nearest_week_date]
+
+    # --------------------------------------------------
+    # 10. 실제 가격 변동률 계산
+    # --------------------------------------------------
+    if day_before_price and day_before_price > 0:
         diff_percent = round(
-            ((current_price - day_before_price) / day_before_price) * 100, 1
+            ((current_price - day_before_price) / day_before_price) * 100,
+            1,
         )
-        baseline_day_price = day_before_price
     else:
         diff_percent = 0.0
-        baseline_day_price = current_price
 
-    # 3. 수급 모멘텀 분석
-    is_uptrend = current_price >= baseline_day_price and diff_percent >= 0
-
-    # 4. 실시간 시세 모멘텀 기반 AI 출하 적기 및 최고가 시세 동적 예측
-    if is_uptrend:
-        peak_price = int(current_price * 1.12)
-        next_week_price = int(current_price * 1.04)
-        advice = "추가 상승 여력 - 보유 후 분할 출하 권장"
-        optimal_date = "3~4일 뒤 고점 형성 예상"
-        description = (
-            f"현재 '{matched_item_name}'의 실시간 도매 시세가 전일 대비 {diff_percent}% 상승 흐름을 보이고 있습니다. "
-            f"단기 최고점 형성이 기대되므로 시세를 모니터링하며 출하하세요."
-        )
+    # --------------------------------------------------
+    # 11. 실제 가격 흐름 설명
+    # --------------------------------------------------
+    if diff_percent > 0:
+        advice = "전일 대비 가격 상승"
+    elif diff_percent < 0:
+        advice = "전일 대비 가격 하락"
     else:
-        peak_price = current_price
-        next_week_price = int(current_price * 0.9)
-        advice = "하락세 주의 - 조기 출하 및 품질 관리 권장"
-        optimal_date = "이번 주 내 신속한 출하"
-        description = (
-            f"주요 시장 반입량이 늘어나며 '{matched_item_name}'의 실시간 시세(전일 대비 {diff_percent}%)가 조정을 받고 있습니다. "
-            f"추가 하락 전 출하 타이밍을 검토하세요."
+        advice = "전일 대비 가격 보합 또는 비교 데이터 없음"
+
+    latest_date_text = latest_date.strftime("%Y-%m-%d")
+
+    description = (
+        f"{latest_date_text} 기준 토마토 중품의 "
+        f"전국 주요 도매시장 평균 가격은 "
+        f"{current_price:,}원/kg입니다."
+    )
+
+    if day_before_price is not None:
+        description += (
+            f" 직전 조사일 대비 {diff_percent}% 변동했습니다."
         )
 
-    immediate_sell_price = current_price
-    stored_sell_price = peak_price if is_uptrend else max(current_price, next_week_price)
-    recommended_timing = f"{optimal_date} ({advice}) — {description}"
-
+    # --------------------------------------------------
+    # 12. 결과 반환
+    # --------------------------------------------------
     return {
         "success": True,
-        "crop_name": matched_item_name,
-        "recommended_timing": recommended_timing,
-        "immediate_sell_price": immediate_sell_price,
-        "stored_sell_price": stored_sell_price,
+        "crop_name": resolved_crop_name,
+
+        "recommended_timing": (
+            "실제 가격 데이터 수집 완료. "
+            "미래 가격 예측 모델은 아직 연결되지 않았습니다."
+        ),
+
+        "immediate_sell_price": current_price,
+
+        # 아직 보관 후 판매가격을 예측하지 않으므로 None
+        "stored_sell_price": None,
+
         "current_price": current_price,
         "week_before_price": week_before_price,
-        "unit": unit,
-        "market_name": "KAMIS 공공데이터 도매시장 평균",
+
+        "unit": "원/kg",
+        "market_name": "전국 주요 도매시장 평균",
+
         "advice": advice,
         "description": description,
-        "peak_price": peak_price,
-        "next_week_price": next_week_price,
+
+        # 미래 예측값은 임의로 만들지 않음
+        "peak_price": None,
+        "next_week_price": None,
+
         "diff_percent": diff_percent,
-        "optimal_date": optimal_date,
+        "optimal_date": "예측 모델 연결 전",
+
+        # 실제 데이터 기준일
+        "price_date": latest_date_text,
     }

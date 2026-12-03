@@ -94,6 +94,7 @@ async def analyze_crop(req: CropAnalysisRequest):
         """
         print("함수 위치:",inspect.getsourcefile(get_grid_coords))
         print("비동기 함수 여부:",inspect.iscoroutinefunction(get_grid_coords))
+        print("[analyze-crop] 전달 주소:", req.address_str)
         nx, ny, region_name = get_grid_coords(req.address_str)
         weather_data = await fetch_weather_data(nx, ny)
         
@@ -160,6 +161,7 @@ async def analyze_crop(req: CropAnalysisRequest):
         if bloom_date_str:
             filtered_weather = [w for w in filtered_weather if w.date >= bloom_date_str]
         print("GDD 호출 직전 파종일:", req.plant_date)
+        print("전달할 목표 GDD:", target_temp)
         gdd_result = await fetch_historical_gdd(
             address_str=req.address_str,
             plant_date=req.plant_date,
@@ -311,6 +313,7 @@ async def get_grop_recommendations(sigungu: str = "부산 수영구"):
     """
     try:
         # 1. 기상청 격자 좌표 변환 및 실시간 날씨 데이터 조회 연동
+        print("[recommendations] 전달 지역:", sigungu)
         nx, ny, region_name = get_grid_coords(sigungu)
         weather_data = await fetch_weather_data(nx, ny)
         current_temp = weather_data.get("current_temp",15.0)
@@ -417,6 +420,7 @@ async def analyze_weather_hazards(sigungu: str = "부산 수영구"):
     농작물 재해 위험 여부를 동적으로 산출합니다.
     """
     try:
+        print("[weather-hazards] 전달 지역:", sigungu)
         nx, ny, region_name = get_grid_coords(sigungu)
         weather_data = await fetch_weather_data(nx, ny)
         
@@ -550,13 +554,38 @@ async def get_integrated_farm_analysis(
         # 4. 작물 정보 가져오기
         crop_name = crop.name
         address = farm_info.address
-        plant_date = crop.plantDate
 
-        if not plant_date:
+        
+        # 재배 방식과 날짜 가져오기
+        cultivation_method = crop.cultivationMethod
+        plant_date = crop.plantDate
+        transplant_date = crop.transplantDate
+
+        # 재배 방식에 따라 GDD 계산 시작일 결정
+        if cultivation_method == "DIRECT_SEEDING":
+            # 직파 재배: 파종일부터 계산
+            gdd_start_date = plant_date
+
+        elif cultivation_method == "TRANSPLANTING":
+            # 정식 재배: 정식일부터 계산
+            gdd_start_date = transplant_date
+
+        else:
             raise HTTPException(
                 status_code=400,
-                detail="해당 작물의 파종일이 등록되지 않았습니다."
+                detail="재배 방식을 선택해주세요."
             )
+
+        # 선택한 재배 방식에 맞는 시작일이 없으면 분석 중단
+        if not gdd_start_date:
+            raise HTTPException(
+                status_code=400,
+                detail="재배 방식에 맞는 파종일 또는 정식일을 등록해주세요."
+            )
+
+        # 날짜 형식 통일
+        if hasattr(gdd_start_date, "strftime"):
+            gdd_start_date = gdd_start_date.strftime("%Y-%m-%d")
 
         # 5. 작물별 온도 정보
         crop_profile = CROP_TEMP_MASTER.get(
@@ -575,6 +604,12 @@ async def get_integrated_farm_analysis(
             if crop.targetGdd is not None
             else crop_profile["target_temp"]
         )
+        print("========== GDD 목표값 출처 확인 ==========")
+        print("작물명:", crop_name)
+        print("DB targetGdd:", crop.targetGdd)
+        print("작물 기본 target_temp:", crop_profile["target_temp"])
+        print("최종 적용 target_gdd:", target_gdd)
+        print("=========================================")
 
         yield_per_pyeong = crop_profile["yield_per_pyeong"]
         category = crop_profile["category"]
@@ -596,10 +631,10 @@ async def get_integrated_farm_analysis(
 
         print("주소 기반 지역:", region_name)
         print("주소 기반 격자 좌표:", grid_x, grid_y)
-
+        print("전달할 목표 GDD:", target_gdd)
         harvest_analysis = await fetch_historical_gdd(
             address_str=address,
-            plant_date=plant_date,
+            plant_date=gdd_start_date,
             base_temp=base_temp,
             target_gdd=target_gdd,
             grid_x=grid_x,
@@ -625,7 +660,10 @@ async def get_integrated_farm_analysis(
             "crop_name": crop_name,
             "category": category,
             "address": address,
+            "cultivation_method": cultivation_method,
             "plant_date": plant_date,
+            "transplant_date": transplant_date,
+            "gdd_start_date": gdd_start_date,
             "bloom_date": crop.bloomDate,
             "harvest_info": harvest_analysis,
             "yield_info": {
