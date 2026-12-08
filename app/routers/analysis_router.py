@@ -641,16 +641,27 @@ async def get_integrated_farm_analysis(
             grid_y=grid_y
         )
 
-        # 8. KAMIS 실시간 시세 예측
-        market_prediction = await fetch_and_calculate_market_prediction(
-            db,
-            crop_name=crop_name
+        # 실제 관측 데이터 기반 현재 GDD 저장
+        crop.currentGdd = round(
+            harvest_analysis["current_accumulated_temp"]
         )
 
-        # 9. 예상 수확량 계산
+        db.commit()
+        db.refresh(crop)
+        
+        
+        # 8. 예상 수확량 계산
         expected_total_yield = round(
             area_pyeong * yield_per_pyeong,
             1
+        )
+
+        # 9. KAMIS 실시간 시세 예측
+        market_prediction = await fetch_and_calculate_market_prediction(
+            db=db,
+            crop_name=crop_name,
+            estimated_harvest_date=harvest_analysis.get("estimated_harvest_date"),
+            expected_yield_kg=expected_total_yield
         )
 
         return {
@@ -670,10 +681,11 @@ async def get_integrated_farm_analysis(
                 "cultivation_area_pyeong": area_pyeong,
                 "yield_per_pyeong_kg": yield_per_pyeong,
                 "expected_total_yield_kg": expected_total_yield,
-                "growth_condition": "매우 양호"
+                "growth_condition": "생육 상태 분석 데이터 없음"
             },
             "market_info": market_prediction
         }
+
 
     except HTTPException:
         raise

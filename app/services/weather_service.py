@@ -182,7 +182,6 @@ def get_nearest_asos_station(grid_x, grid_y):
 
 
 def get_grid_coords(address_str: str) -> tuple[int, int, str]:
-    print("🔥 get_grid_coords 함수 실행됨!")
     """지역 문자열을 기상청 격자 X, Y 좌표로 변환합니다."""
 
     if not address_str or df_grid is None:
@@ -229,13 +228,9 @@ def get_grid_coords(address_str: str) -> tuple[int, int, str]:
             )
         ]
 
-    print("검색 시도 지역:", sido, sigg)
-    print("검색된 행 개수:", len(matched) if matched is not None else 0)
-
     if matched is None or matched.empty:
         raise ValueError(f"기상청 격자 좌표를 찾을 수 없습니다: {address_str}")
 
-    print("검색된 지역 개수:", len(matched))
 
     # 여러 읍면동이 검색되면 가장 많이 사용되는 좌표 선택
     coordinate_counts = (
@@ -383,193 +378,312 @@ class WeatherService:
             response.raise_for_status()
             data = response.json()
 
-        response_info = data.get("response", {})
-        header = response_info.get("header", {})
+            response_info = data.get("response", {})
+            header = response_info.get("header", {})
 
-        if header.get("resultCode") != "00":
-            raise RuntimeError(
-                f"기상청 단기예보 오류: {header.get('resultMsg')}"
+            if header.get("resultCode") != "00":
+                raise RuntimeError(
+                    f"기상청 단기예보 오류: {header.get('resultMsg')}"
+                )
+
+            items = (
+                response_info
+                .get("body", {})
+                .get("items", {})
+                .get("item", [])
             )
 
-        items = (
-            response_info
-            .get("body", {})
-            .get("items", {})
-            .get("item", [])
-        )
+            if isinstance(items, dict):
+                items = [items]
 
-        if isinstance(items, dict):
-            items = [items]
+            if not items:
+                raise ValueError("기상청 예보 데이터가 없습니다.")
 
-        if not items:
-            raise ValueError("기상청 예보 데이터가 없습니다.")
+            # 날짜별 데이터 저장
+            daily_data = {}
 
-        # 날짜별 데이터 저장
-        daily_data = {}
+            for item in items:
+                category = item.get("category")
+                forecast_date = item.get("fcstDate")
+                forecast_value = item.get("fcstValue")
 
-        for item in items:
-            category = item.get("category")
-            forecast_date = item.get("fcstDate")
-            forecast_value = item.get("fcstValue")
+                if not forecast_date or forecast_value is None:
+                    continue
 
-            if not forecast_date or forecast_value is None:
-                continue
+                forecast_day = datetime.strptime(
+                    forecast_date, "%Y%m%d"
+                ).date()
 
-            forecast_day = datetime.strptime(
-                forecast_date, "%Y%m%d"
-            ).date()
+                # 오늘 예보 제외
+                if forecast_day < tomorrow:
+                    continue
 
-            # 오늘 예보 제외
-            if forecast_day < tomorrow:
-                continue
+                date_key = forecast_day.strftime("%Y-%m-%d")
 
-            date_key = forecast_day.strftime("%Y-%m-%d")
+                if date_key not in daily_data:
+                    daily_data[date_key] = {
+                        "TMP": [],
+                        "TMN": [],
+                        "TMX": [],
+                        "POP": [],
+                        "SKY": [],
+                        "PTY": [],
+                    }
 
-            if date_key not in daily_data:
-                daily_data[date_key] = {
-                    "TMP": [],
-                    "TMN": [],
-                    "TMX": [],
-                    "POP": [],
-                    "SKY": [],
-                    "PTY": [],
-                }
+                if category not in daily_data[date_key]:
+                    continue
 
-            if category not in daily_data[date_key]:
-                continue
+                daily_data[date_key][category].append(forecast_value)
 
-            daily_data[date_key][category].append(forecast_value)
-
-        # 코드값을 한글 날씨로 변환
-        sky_names = {
-            "1": "맑음",
-            "3": "구름많음",
-            "4": "흐림",
-        }
-
-        pty_names = {
-            "0": "없음",
-            "1": "비",
-            "2": "비/눈",
-            "3": "눈",
-            "4": "소나기",
-            "5": "빗방울",
-            "6": "빗방울눈날림",
-            "7": "눈날림",
-        }
-
-        result = {}
-
-        for date_key, values in sorted(daily_data.items()):
-
-            # 시간별 기온
-            temps = [
-                float(v) for v in values["TMP"]
-                if v not in (None, "")
-            ]
-
-            if not temps:
-                continue
-
-            # 최저/최고기온
-            tmn_values = [
-                float(v) for v in values["TMN"]
-                if v not in (None, "")
-            ]
-
-            tmx_values = [
-                float(v) for v in values["TMX"]
-                if v not in (None, "")
-            ]
-
-            # 강수확률: 해당 날짜 예보 중 가장 높은 값
-            pop_values = [
-                float(v) for v in values["POP"]
-                if v not in (None, "")
-            ]
-
-            # 하늘 상태: 가장 자주 등장한 예보값
-            sky_values = values["SKY"]
-
-            sky = "정보없음"
-
-            if sky_values:
-                sky_counts = {}
-
-                for value in sky_values:
-                    sky_counts[value] = sky_counts.get(value, 0) + 1
-
-                sky_code = max(
-                    sky_counts,
-                    key=sky_counts.get
-                )
-
-                sky = sky_names.get(sky_code, "정보없음")
-
-            # 강수 형태: 강수 코드가 하나라도 있으면
-            # 가장 자주 등장한 강수 코드 사용
-            pty_values = [
-                value for value in values["PTY"]
-                if value != "0"
-            ]
-
-            pty = "없음"
-
-            if pty_values:
-                pty_counts = {}
-
-                for value in pty_values:
-                    pty_counts[value] = pty_counts.get(value, 0) + 1
-
-                pty_code = max(
-                    pty_counts,
-                    key=pty_counts.get
-                )
-
-                pty = pty_names.get(pty_code, "정보없음")
-
-            
-            result[date_key] = {
-                "avg_temp": round(
-                    sum(temps) / len(temps), 1
-                ),
-                "min_temp": (
-                    min(tmn_values)
-                    if tmn_values
-                    else None
-                ),
-                "max_temp": (
-                    max(tmx_values)
-                    if tmx_values
-                    else None
-                ),
-                "pop": (
-                    max(pop_values)
-                    if pop_values
-                    else None
-                ),
-                "sky": sky,
-                "pty": pty,
-
-                # 하루에 수집된 시간별 기온 개수
-                "temp_sample_count": len(temps),
-
-                # 표본이 18개 미만이면 일평균 추정에 사용하지 않음
-                "is_complete": len(temps) >= 18,
+            # 코드값을 한글 날씨로 변환
+            sky_names = {
+                "1": "맑음",
+                "3": "구름많음",
+                "4": "흐림",
             }
 
-        # 모든 날짜의 데이터 처리 완료 후 실행
-        if not result:
+            pty_names = {
+                "0": "없음",
+                "1": "비",
+                "2": "비/눈",
+                "3": "눈",
+                "4": "소나기",
+                "5": "빗방울",
+                "6": "빗방울눈날림",
+                "7": "눈날림",
+            }
+
+            result = {}
+
+            for date_key, values in sorted(daily_data.items()):
+
+                # 시간별 기온
+                temps = [
+                    float(v) for v in values["TMP"]
+                    if v not in (None, "")
+                ]
+
+                if not temps:
+                    continue
+
+                # 최저/최고기온
+                tmn_values = [
+                    float(v) for v in values["TMN"]
+                    if v not in (None, "")
+                ]
+
+                tmx_values = [
+                    float(v) for v in values["TMX"]
+                    if v not in (None, "")
+                ]
+
+                # 강수확률: 해당 날짜 예보 중 가장 높은 값
+                pop_values = [
+                    float(v) for v in values["POP"]
+                    if v not in (None, "")
+                ]
+
+                # 하늘 상태: 가장 자주 등장한 예보값
+                sky_values = values["SKY"]
+
+                sky = "정보없음"
+
+                if sky_values:
+                    sky_counts = {}
+
+                    for value in sky_values:
+                        sky_counts[value] = sky_counts.get(value, 0) + 1
+
+                    sky_code = max(
+                        sky_counts,
+                        key=sky_counts.get
+                    )
+
+                    sky = sky_names.get(sky_code, "정보없음")
+
+                # 강수 형태: 강수 코드가 하나라도 있으면
+                # 가장 자주 등장한 강수 코드 사용
+                pty_values = [
+                    value for value in values["PTY"]
+                    if value != "0"
+                ]
+
+                pty = "없음"
+
+                if pty_values:
+                    pty_counts = {}
+
+                    for value in pty_values:
+                        pty_counts[value] = pty_counts.get(value, 0) + 1
+
+                    pty_code = max(
+                        pty_counts,
+                        key=pty_counts.get
+                    )
+
+                    pty = pty_names.get(pty_code, "정보없음")
+
+                
+                result[date_key] = {
+                    "avg_temp": round(
+                        sum(temps) / len(temps), 1
+                    ),
+                    "min_temp": (
+                        min(tmn_values)
+                        if tmn_values
+                        else None
+                    ),
+                    "max_temp": (
+                        max(tmx_values)
+                        if tmx_values
+                        else None
+                    ),
+                    "pop": (
+                        max(pop_values)
+                        if pop_values
+                        else None
+                    ),
+                    "sky": sky,
+                    "pty": pty,
+
+                    # 하루에 수집된 시간별 기온 개수
+                    "temp_sample_count": len(temps),
+
+                    # 표본이 18개 미만이면 일평균 추정에 사용하지 않음
+                    "is_complete": len(temps) >= 18,
+                }
+
+            # 모든 날짜의 데이터 처리 완료 후 실행
+            if not result:
+                raise ValueError(
+                    "날짜별 미래 기온 예보를 계산할 수 없습니다."
+                )
+
+            print("날짜별 미래 예보:", result)
+
+            return result
+
+    @staticmethod
+    async def fetch_asos_historical_avg_temps(
+        stn_id: int,
+        years: int = 5
+    ) -> dict:
+        """
+        최근 5년간 ASOS 일별 평균기온을 조회하여
+        월-일별 평균기온을 계산한다.
+
+        반환 예시:
+        {
+            "12-07": 5.2,
+            "12-08": 4.8,
+            "12-09": 3.9
+        }
+        """
+
+        asos_url = (
+            "http://apis.data.go.kr/1360000/"
+            "AsosDalyInfoService/getWthrDataList"
+        )
+
+        current_year = datetime.now().year
+
+        # 월-일별 기온 데이터 저장
+        monthly_daily_temps = {}
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+
+            # 최근 5년의 완료된 연도 데이터 조회
+            for year in range(current_year - years, current_year):
+
+                start_dt = f"{year}0101"
+                end_dt = f"{year}1231"
+
+                params = {
+                    "serviceKey": SERVICE_KEY,
+                    "pageNo": "1",
+                    "numOfRows": "500",
+                    "dataType": "JSON",
+                    "dataCd": "ASOS",
+                    "dateCd": "DAY",
+                    "startDt": start_dt,
+                    "endDt": end_dt,
+                    "stnIds": str(stn_id),
+                }
+
+                print(
+                    f"ASOS 장기 기온 조회: "
+                    f"{year}년 / 관측소 {stn_id}"
+                )
+
+                response = await client.get(
+                    asos_url,
+                    params=params
+                )
+
+                response.raise_for_status()
+
+                data = response.json()
+
+                response_info = data.get("response", {})
+                header = response_info.get("header", {})
+
+                if header.get("resultCode") != "00":
+                    raise RuntimeError(
+                        f"ASOS 장기 기온 API 오류: "
+                        f"{header.get('resultMsg')}"
+                    )
+
+                items = (
+                    response_info
+                    .get("body", {})
+                    .get("items", {})
+                    .get("item", [])
+                )
+
+                if isinstance(items, dict):
+                    items = [items]
+
+                for record in items:
+
+                    avg_ta = record.get("avgTa")
+                    observed_date = record.get("tm")
+
+                    if not avg_ta or not observed_date:
+                        continue
+
+                    try:
+                        temperature = float(avg_ta)
+                    except (ValueError, TypeError):
+                        continue
+
+                    # YYYY-MM-DD에서 MM-DD 추출
+                    month_day = observed_date[5:10]
+
+                    monthly_daily_temps.setdefault(
+                        month_day, []
+                    ).append(temperature)
+
+        if not monthly_daily_temps:
             raise ValueError(
-                "날짜별 미래 기온 예보를 계산할 수 없습니다."
+                "최근 5년간 ASOS 평균기온 데이터가 없습니다."
             )
 
-        print("날짜별 미래 예보:", result)
+        # 월-일별 최근 5년 평균기온 계산
+        historical_avg_temps = {
+            month_day: round(
+                sum(temperatures) / len(temperatures), 1
+            )
+            for month_day, temperatures
+            in monthly_daily_temps.items()
+        }
 
-        return result
+        print(
+            "ASOS 장기 평균기온 데이터 생성 완료:",
+            len(historical_avg_temps),
+            "일"
+        )
 
-    
-
+        return historical_avg_temps
 
     @staticmethod
     async def fetch_historical_gdd(
@@ -671,8 +785,6 @@ class WeatherService:
             try:
                 response = await client.get(asos_url, params=params)
 
-                print(f"ASOS 응답 상태: {response.status_code}")
-
                 # HTTP 오류 확인
                 response.raise_for_status()
 
@@ -681,9 +793,6 @@ class WeatherService:
                 response_info = data.get("response", {})
                 header = response_info.get("header", {})
                 body = response_info.get("body", {})
-
-                print(f"ASOS 결과 코드: {header.get('resultCode')}")
-                print(f"ASOS 결과 메시지: {header.get('resultMsg')}")
 
                 if header.get("resultCode") != "00":
                     raise ValueError(
@@ -698,8 +807,6 @@ class WeatherService:
 
                 if not items:
                     raise ValueError("ASOS 관측 데이터가 없습니다.")
-
-                print(f"ASOS 수신 데이터 개수: {len(items)}")
 
                 # 숫자 변환 함수
                 def safe_float(value):
@@ -729,9 +836,7 @@ class WeatherService:
                             "gdd": effective_temp,
                             "accumulated_gdd": total_gdd
                         })
-
-                       
-
+                      
                     rain = sum_rn if sum_rn is not None else 0.0
 
                     # 2. 일조량 부족 패널티
@@ -773,12 +878,7 @@ class WeatherService:
 
                         historical_delay_days = delay_days
 
-                print(f"실제 누적 적산온도: {total_gdd}")
-                print(f"계산된 일별 데이터 개수: {len(daily_gdds)}")
-                print(f"환경 지연 일수: {delay_days}")
-
             except Exception as e:
-                print(f"ASOS 기상 데이터 조회 오류: {e}")
                 raise RuntimeError(
                     f"적산온도 계산을 위한 기상 데이터 조회 실패: {e}"
                 ) from e
@@ -991,7 +1091,7 @@ class WeatherService:
             )
 
             estimated_harvest_date = estimated_date.strftime(
-                "%Y년 %m년 %d일"
+                "%Y년 %m월 %d일"
             )
 
             harvest_window = ()

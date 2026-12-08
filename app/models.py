@@ -50,6 +50,7 @@ class Crop(Base):
     id = Column(Integer, primary_key=True, index=True)
     farmId = Column("farmId", Integer, ForeignKey("farm.id"), nullable=False)
     name = Column("name", String, nullable=False)
+    variety = Column("variety", String, nullable=True)
     status = Column("status", String, default="ACTIVE", nullable=False)
     
     # 프론트엔드 UI용 필드 추가
