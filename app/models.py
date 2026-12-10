@@ -1,9 +1,10 @@
 from datetime import datetime
 from app.database import Base
-from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, Boolean
+from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, Boolean, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.dialects.postgresql import ARRAY
 import uuid
+
 
 class User(Base):
     __tablename__ = "users"
@@ -204,3 +205,41 @@ class PestDiagnosisLogModel(Base):
     prescription = Column(Text, nullable=True)
     image_path = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class AsosDailyTemperature(Base):
+    """ASOS 관측소별 일별 평균기온 원본 데이터"""
+
+    __tablename__ = "asos_daily_temperatures"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "stn_id",
+            "observed_date",
+            name="uq_asos_station_date"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    stn_id = Column(String(10), nullable=False, index=True)
+    observed_date = Column(Date, nullable=False, index=True)
+    avg_temp = Column(Float, nullable=False)
+
+class AsosYearlySync(Base):
+    __tablename__ = "asos_yearly_sync"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "stn_id",
+            "year",
+            name="uq_asos_station_year"
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    stn_id = Column(String(10), nullable=False, index=True)
+    year = Column(Integer, nullable=False)
+    last_synced_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )

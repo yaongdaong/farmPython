@@ -5,12 +5,15 @@ from pathlib import Path
 from functools import lru_cache
 import asyncio
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from typing import List, Dict, Any, Tuple
 import httpx
 from app.config import SERVICE_KEY, df_grid
+from app.models import AsosDailyTemperature, AsosYearlySync
 from app.schemas.crop import WeatherInfo
-
+import time
+from sqlalchemy.orm import Session
+import time
 
 # ==========================================
 # 1. 전국 ASOS 관측소 목록 불러오기
@@ -565,6 +568,7 @@ class WeatherService:
 
     @staticmethod
     async def fetch_asos_historical_avg_temps(
+        db: Session,
         stn_id: int,
         years: int = 5
     ) -> dict:
@@ -586,6 +590,9 @@ class WeatherService:
         )
 
         current_year = datetime.now().year
+
+        # 장기 ASOS 조회 전체 시간 측정 시작
+        asos_total_start = time.perf_counter()
 
         # 월-일별 기온 데이터 저장
         monthly_daily_temps = {}
@@ -609,6 +616,8 @@ class WeatherService:
                     "endDt": end_dt,
                     "stnIds": str(stn_id),
                 }
+
+                year_start = time.perf_counter()
 
                 print(
                     f"ASOS 장기 기온 조회: "
@@ -663,6 +672,12 @@ class WeatherService:
                         month_day, []
                     ).append(temperature)
 
+        print(
+            f"[성능] ASOS {year}년 데이터 처리: "
+            f"{time.perf_counter() - year_start:.2f}초 "
+            f"(조회 건수: {len(items)}건)"
+        )
+
         if not monthly_daily_temps:
             raise ValueError(
                 "최근 5년간 ASOS 평균기온 데이터가 없습니다."
@@ -683,10 +698,16 @@ class WeatherService:
             "일"
         )
 
+        print(
+            f"[성능] ASOS 장기 기온 전체 조회: "
+            f"{time.perf_counter() - asos_total_start:.2f}초"
+        )
+
         return historical_avg_temps
 
     @staticmethod
     async def fetch_historical_gdd(
+        db: Session,
         address_str: str, 
         plant_date: str, 
         base_temp: float = 0.0, 
@@ -694,7 +715,8 @@ class WeatherService:
         buffer_days: int = 2,
         crop_category: str = "과채류", # 작물 카테고리 (환경 패널티 적용 기준)
         grid_x: int = None,
-        grid_y: int = None
+        grid_y: int = None,
+        
     ) -> dict:
         """
         ASOS 일별 기온, 강수량(sumRn), 일조시간(ss) 데이터를 함께 조회하여
@@ -948,11 +970,18 @@ class WeatherService:
 
         # ==========================================
         # 4. 미래 기상청 예보 조회
-        # ==========================================
+        # ===================================
+        
+        forecast_start = time.perf_counter()
 
         forecast_data = await WeatherService.fetch_daily_forecast_temps(
             grid_x,
             grid_y
+        )
+
+        print(
+            f"[성능] 미래 기상 예보 조회: "
+            f"{time.perf_counter() - forecast_start:.2f}초"
         )
 
         projected_gdd = total_gdd
@@ -1027,13 +1056,22 @@ class WeatherService:
             next_date = base_date + timedelta(days=1)
 
             # 최근 5년간 ASOS 같은 날짜의 평균기온 조회
+
+            historical_start = time.perf_counter()
+
             historical_avg_temps = (
                 await WeatherService.fetch_asos_historical_avg_temps(
+                    db=db,
                     stn_id=stn_id,
                     years=5
                 )
             )
 
+            print(
+                f"[성능] 장기 기온 통계 함수 호출: "
+                f"{time.perf_counter() - historical_start:.2f}초"
+            )
+            
             long_term_used_days = 0
 
             for day in range(365):
@@ -1186,6 +1224,7 @@ async def get_weather_alerts(sigungu: str):
     return await WeatherService.get_weather_alerts(sigungu)
 
 async def fetch_historical_gdd(
+        db: Session,
         address_str: str,
         plant_date: str,
         base_temp: float = 0.0,
@@ -1197,6 +1236,7 @@ async def fetch_historical_gdd(
 ) -> dict:
     """WeatherService.fetch_historical_gdd를 호출하는 모듈 레벨 래퍼"""
     return await WeatherService.fetch_historical_gdd(
+        db=db,
         address_str=address_str,
         plant_date=plant_date,
         base_temp=base_temp,

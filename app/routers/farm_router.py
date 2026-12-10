@@ -6,21 +6,8 @@ from datetime import datetime
 from app.database import get_db
 from app.models import User, Farm, FarmLog, HarvestReservationModel
 from app.schemas.crop import FertilizerRequest, HarvestScheduleRequest
-
+from app.utils.auth import get_current_user
 router = APIRouter(prefix="/api", tags=["Farm"])
-
-def get_test_user(db:Session):
-    """로그인 구현 전 테스트 사용자 조회"""
-    user = db.query(User).filter(
-        User.email == "test-user@local.dev"
-    ).first()
-
-    if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="테스트 사용자를 찾을 수 없습니다."
-        )
-    return user
 
 # ==========================================
 # 1. 농장 및 영농 정보 조회 API
@@ -30,7 +17,7 @@ async def get_farm_list(db: Session = Depends(get_db)):
     """등록된 농장 목록과 최신 영농 생장 단계를 조인하여 반환합니다."""
 
     # 1. 테스트 사용자 조회
-    user = get_test_user(db)
+    user = get_current_user(db)
 
     print("현재 선택된 사용자:", user.email)
     print("현재 사용자 ID:", user.id)
@@ -108,7 +95,7 @@ async def calculate_fertilizer(payload: FertilizerRequest):
 async def harvest_schedule(payload: HarvestScheduleRequest, db: Session = Depends(get_db)):
     """수확 D-7 단골 예약 SMS 발송 및 직거래 쇼핑몰 메인 팝업 노출 정보를 DB에 저장합니다."""
     try:
-        user = get_test_user(db)
+        user = get_current_user(db)
 
         farm = db.query(Farm).filter(
             Farm.id == payload.farmId,

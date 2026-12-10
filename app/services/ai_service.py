@@ -1,30 +1,85 @@
 # ai_service.py: AI 비전 모델을 통한 병해충 진단 및 처방 로직을 담당합니다.
-import re
-from urllib.parse import urlparse, parse_qs
-from pathlib import Path
-from datetime import datetime, timedelta, date
-import numpy as np
-from typing import List, Any, Dict, Optional, Tuple
-from PIL import Image
-import httpx
-import logging
-from sqlalchemy.orm import Session
-from urllib.parse import unquote
-from app.config import MODEL_PATH, SERVICE_KEY
-from app.models import Crop
-from app.services.kamis_code_service import find_kamis_item, find_kamis_items
+import asyncio
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from copy import deepcopy
+from datetime import date, datetime, timedelta
+import logging
+import math
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+import httpx
+import numpy as np
+from PIL import Image
+from sqlalchemy.orm import Session
+
+from app import config as app_config
+from app.config import MODEL_PATH, SERVICE_KEY
+from app.models import Crop  # noqa: F401
+from app.services.kamis_code_service import find_kamis_items
 
 logger = logging.getLogger(__name__)
+KST = ZoneInfo("Asia/Seoul")
+
+PEST_MODEL_PATH: Optional[Path] = getattr(app_config, "PEST_MODEL_PATH", None)
+
+# ==========================================
+# KAMIS 가격 데이터 메모리 캐시
+# ==========================================
+_KAMIS_PRICE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+# 6시간 동안 같은 작물의 가격 데이터 재사용
+_KAMIS_CACHE_TTL_SECONDS = 6 * 60 * 60
+_KAMIS_FALLBACK_MAX_PAGES = 50
+_KAMIS_PAGE_SIZE = 500
+_KAMIS_CONCURRENCY = 5
 
 TORCH_AVAILABLE = True
+
 try:
     import torch
     import torch.nn as nn
-    import torchvision.transforms as transforms
     import torchvision.models as models
+    import torchvision.transforms as transforms
 except ImportError:
     TORCH_AVAILABLE = False
+
+
+def _today_kst() -> date:
+    """한국 시간(KST) 기준 오늘 날짜를 반환합니다."""
+    return datetime.now(KST).date()
+
+
+def _safe_year_date(year: int, month: int, day: int) -> Optional[date]:
+    """윤년 2월 29일 등 존재하지 않는 날짜를 안전하게 보정합니다."""
+    try:
+        return date(year, month, day)
+    except ValueError:
+        if month == 2 and day == 29:
+            return date(year, 2, 28)
+        return None
+
+
+def _parse_iso_or_ymd_date(raw_date: Any) -> Optional[date]:
+    """'YYYYMMDD' 또는 ISO 날짜 문자열을 date 객체로 변환합니다."""
+    if raw_date is None:
+        return None
+    if isinstance(raw_date, date) and not isinstance(raw_date, datetime):
+        return raw_date
+    if isinstance(raw_date, datetime):
+        return raw_date.date()
+
+    date_text = str(raw_date).strip().replace("/", "-")
+    if not date_text:
+        return None
+
+    if len(date_text) == 8 and date_text.isdigit():
+        return date(int(date_text[:4]), int(date_text[4:6]), int(date_text[6:8]))
+
+    return date.fromisoformat(date_text[:10])
 
 
 # ==========================================
@@ -35,38 +90,47 @@ if TORCH_AVAILABLE:
         def __init__(self, input_size=4, hidden_size=64, num_layers=2, output_days=30):
             super(WeatherLSTM, self).__init__()
             self.lstm = nn.LSTM(
-                input_size, hidden_size, num_layers, batch_first=True,
-                dropout=0.2 if num_layers > 1 else 0.0
+                input_size,
+                hidden_size,
+                num_layers,
+                batch_first=True,
+                dropout=0.2 if num_layers > 1 else 0.0,
             )
             self.fc = nn.Sequential(
                 nn.Linear(hidden_size, 32),
                 nn.ReLU(),
-                nn.Linear(32, output_days)
+                nn.Linear(32, output_days),
             )
 
         def forward(self, x):
             out, _ = self.lstm(x)
-            out = self.fc(out[:, -1, :])
-            return out
+            return self.fc(out[:, -1, :])
 else:
     class WeatherLSTM:  # type: ignore[no-redef]
         pass
 
 
 class WeatherPredictorEngine:
-    def __init__(self, model_path: Path):
+    def __init__(self, model_path: Optional[Path]):
         self.model_path = Path(model_path) if model_path is not None else Path("")
         self.model = None
         self.output_days = 30
-        if TORCH_AVAILABLE and self.model_path.exists():
+
+        if TORCH_AVAILABLE and str(self.model_path) and self.model_path.is_file():
             try:
-                self.model = WeatherLSTM(input_size=4, hidden_size=64, output_days=self.output_days)
+                self.model = WeatherLSTM(
+                    input_size=4,
+                    hidden_size=64,
+                    output_days=self.output_days,
+                )
                 self.model.load_state_dict(
                     torch.load(self.model_path, map_location=torch.device("cpu"))
                 )
                 self.model.eval()
+                logger.info("날씨 예측 LSTM 모델 로드 완료: %s", self.model_path)
             except Exception as e:
-                print(f"⚠️ 날씨 모델 로드 실패: {e}")
+                self.model = None
+                logger.warning("날씨 모델 로드 실패: %s", e)
 
     def predict_future_temps(self, recent_weather: List[Any], base_avg_temp: float) -> List[float]:
         if TORCH_AVAILABLE and self.model is not None and len(recent_weather) >= 7:
@@ -92,26 +156,13 @@ class WeatherPredictorEngine:
 
                 input_tensor = torch.tensor([feature_matrix], dtype=torch.float32)
                 with torch.no_grad():
-                    predictions = self.model(input_tensor).squeeze(0).numpy().tolist()
-                    return [round(p, 1) for p in predictions]
+                    predictions = self.model(input_tensor).squeeze(0).cpu().numpy().tolist()
+                    return [round(float(p), 1) for p in predictions]
             except Exception as e:
-                print(f"⚠️ LSTM 추론 오류: {e}")
+                logger.warning("LSTM 추론 오류: %s", e)
 
-        # Fallback 계절성 패턴 예측
-        predicted_temps = []
-        current_date = datetime.now()
-        for i in range(1, self.output_days + 1):
-            target_dt = current_date + timedelta(days=i)
-            m = target_dt.month
-            trend = (
-                0.1 if m in [6, 7, 8]
-                else (-0.2 if m in [9, 10, 11]
-                else (-0.05 if m in [12, 1, 2] else 0.15))
-            )
-            day_temp = base_avg_temp + (i * trend) + np.sin(i / 2) * 0.8
-            predicted_temps.append(round(day_temp, 1))
-
-        return predicted_temps
+        logger.warning("학습된 날씨 LSTM 모델이 없어 기온 예측을 수행할 수 없습니다.")
+        return []
 
 
 # ==========================================
@@ -124,102 +175,160 @@ class PestDiagnosisEngine:
         self.transform = None
 
         # 질병 분류 클래스 매핑 테이블
-        self.disease_mapping = {
+        self.disease_mapping: Dict[int, Dict[str, str]] = {
             0: {
                 "name": "마늘 잎고라병",
-                "prescription": "초기 발병 상태입니다. 피해 잎을 제거하고 다이센M-45 수화제를 1,000배 희석하여 7일 간격으로 살포하세요."
+                "prescription": (
+                    "초기 발병 상태입니다. 피해 잎을 제거하고 다이센M-45 수화제를 "
+                    "1,000배 희석하여 7일 간격으로 살포하세요."
+                ),
             },
             1: {
                 "name": "고추 탄저병",
-                "prescription": "고온다습한 환경에서 발생하기 쉽습니다. 감염 과실을 즉시 제거하고 보호살균제를 살포하세요."
+                "prescription": (
+                    "고온다습한 환경에서 발생하기 쉽습니다. 감염 과실을 즉시 제거하고 "
+                    "보호살균제를 살포하세요."
+                ),
             },
             2: {
                 "name": "토마토 잿빛곰팡이병",
-                "prescription": "하우스 내 환기를 철저히 하고 습도를 낮추며, 전용 등록 약제를 관부 중심으로 살포하세요."
+                "prescription": (
+                    "하우스 내 환기를 철저히 하고 습도를 낮추며, 전용 등록 약제를 "
+                    "관부 중심으로 살포하세요."
+                ),
             },
             3: {
                 "name": "정상 (건강한 작물)",
-                "prescription": "병해충 징후가 발견되지 않았습니다. 현재의 적정 시비 및 관수 관리 상태를 유지하세요."
-            }
+                "prescription": (
+                    "병해충 징후가 발견되지 않았습니다. 현재의 적정 시비 및 관수 "
+                    "관리 상태를 유지하세요."
+                ),
+            },
         }
 
         if TORCH_AVAILABLE:
-            try:
-                self.model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-                num_ftrs = self.model.fc.in_features
-                self.model.fc = nn.Linear(num_ftrs, len(self.disease_mapping))
-
-                if pest_model_path and Path(pest_model_path).exists():
-                    self.model.load_state_dict(
-                        torch.load(pest_model_path, map_location=self.device)
-                    )
-
-                self.model.to(self.device)
-                self.model.eval()
-            except Exception as e:
-                print(f"⚠️ 병해충 비전 모델 초기화 실패: {e}")
-
             self.transform = transforms.Compose([
                 transforms.Resize((224, 224)),
                 transforms.ToTensor(),
                 transforms.Normalize(
                     mean=[0.485, 0.456, 0.406],
-                    std=[0.229, 0.224, 0.225]
-                )
+                    std=[0.229, 0.224, 0.225],
+                ),
             ])
 
+            model_file = Path(pest_model_path) if pest_model_path else None
+            if model_file and model_file.is_file():
+                try:
+                    net = models.resnet18(weights=None)
+                    num_ftrs = net.fc.in_features
+                    net.fc = nn.Linear(num_ftrs, len(self.disease_mapping))
+
+                    state_dict = torch.load(model_file, map_location=self.device)
+                    if isinstance(state_dict, dict) and "state_dict" in state_dict:
+                        state_dict = state_dict["state_dict"]
+
+                    net.load_state_dict(state_dict)
+                    net.to(self.device)
+                    net.eval()
+                    self.model = net
+                    logger.info("학습된 병해충 모델 로드 완료: %s", model_file)
+                except Exception:
+                    self.model = None
+                    logger.exception("병해충 모델 로드 실패")
+            else:
+                logger.warning("병해충 학습 모델 파일이 없어 진단 기능을 비활성화합니다.")
+
     def predict_pest(self, image_path: str) -> Dict[str, Any]:
-        """업로드된 이미지 파일을 받아 PyTorch 모델로 추론하고 결과를 반환합니다."""
+        """학습된 병해충 모델로 진단한다."""
         if not TORCH_AVAILABLE or self.model is None or self.transform is None:
             return {
-                "disease_name": "마늘 잎고라병",
-                "probability": 0.92,
-                "prescription": "초기 발병 상태입니다. 피해 잎을 제거하고 다이센M-45 수화제를 1,000배 희석하여 살포하세요."
+                "success": False,
+                "disease_name": None,
+                "probability": None,
+                "prescription": None,
+                "message": "학습된 병해충 진단 모델을 사용할 수 없습니다.",
             }
 
         try:
-            image = Image.open(image_path).convert("RGB")
-            input_tensor = self.transform(image).unsqueeze(0).to(self.device)
+            with Image.open(image_path) as img:
+                rgb_image = img.convert("RGB")
+                input_tensor = self.transform(rgb_image).unsqueeze(0).to(self.device)
 
             with torch.no_grad():
                 outputs = self.model(input_tensor)
-                probabilities = torch.nn.functional.softmax(outputs, dim=1)[0]
-                prob, pred_idx = torch.max(probabilities, dim=0)
+                probabilities = torch.nn.functional.softmax(outputs, dim=1)
+                prob, pred_idx = torch.max(probabilities, dim=1)
 
-                class_id = int(pred_idx.item())
-                confidence = float(prob.item())
+            class_id = int(pred_idx.item())
+            confidence = float(prob.item())
+            disease_info = self.disease_mapping.get(class_id)
 
-            disease_info = self.disease_mapping.get(class_id, self.disease_mapping[0])
+            if disease_info is None:
+                return {
+                    "success": False,
+                    "disease_name": None,
+                    "probability": None,
+                    "prescription": None,
+                    "message": "진단 결과에 해당하는 병해충 정보가 없습니다.",
+                }
 
             return {
+                "success": True,
                 "disease_name": disease_info["name"],
-                "probability": round(confidence, 2),
-                "prescription": disease_info["prescription"]
+                "probability": round(confidence, 4),
+                "prescription": disease_info["prescription"],
             }
-        except Exception as e:
-            print(f"⚠️ 병해충 이미지 추론 예외 발생: {e}")
+        except Exception:
+            logger.exception("병해충 이미지 추론 실패")
             return {
-                "disease_name": "마늘 잎고라병",
-                "probability": 0.88,
-                "prescription": "추론 중 예외가 발생하여 기본 방제 처방을 제공합니다. 피해 부위를 소독하고 경과를 관찰하세요."
+                "success": False,
+                "disease_name": None,
+                "probability": None,
+                "prescription": None,
+                "message": "이미지 분석 중 오류가 발생했습니다.",
             }
 
 
 # 전역 인스턴스 선언 (외부 라우터에서 임포트하여 사용)
 predictor = WeatherPredictorEngine(MODEL_PATH)
-pest_predictor = PestDiagnosisEngine()
+pest_predictor = PestDiagnosisEngine(PEST_MODEL_PATH)
 
-# 적산온도 및 재배 유형(노지/하우스) 현실 반영 헬퍼
+
 def _detect_cultivation_type(
-        cultivation_type: Optional[str] = None,
-        crop_obj: Optional[Any] = None,
-        extra_text: Optional[str] = None,
+    cultivation_type: Optional[str] = None,
+    crop_obj: Optional[Any] = None,
+    extra_text: Optional[str] = None,
 ) -> str:
     """재배 방식('open_field' | 'greenhouse')을 판별합니다."""
-    candidates = [
-        cultivation_type,
-        getattr(crop_obj, "")
-    ]
+    raw_type = (
+        cultivation_type
+        or getattr(crop_obj, "cultivation_type", None)
+        or getattr(crop_obj, "growing_type", None)
+        or ""
+    )
+    normalized_type = str(raw_type).strip().lower()
+
+    if normalized_type in {"greenhouse", "하우스", "시설", "비닐하우스", "유리온실"}:
+        return "greenhouse"
+    if normalized_type in {"open_field", "노지"}:
+        return "open_field"
+
+    combined_text = " ".join(
+        part.strip().lower()
+        for part in [
+            raw_type,
+            getattr(crop_obj, "name", "") or "",
+            getattr(crop_obj, "memo", "") or "",
+            extra_text or "",
+        ]
+        if part and str(part).strip()
+    )
+    if any(keyword in combined_text for keyword in ("하우스", "시설", "온실", "greenhouse")):
+        return "greenhouse"
+
+    return "open_field"
+
+
 def _parse_price(val: object) -> Optional[int]:
     """문자열/숫자 가격을 정수로 변환합니다. 값이 없으면 None을 반환합니다."""
     if val is None:
@@ -258,9 +367,74 @@ def _extract_kamis_items(payload: dict) -> list[dict]:
     return []
 
 
-async def fetch_kamis_three_year_prices(
-    crop_name: str
-) -> dict:
+async def _fetch_kamis_page(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    url: str,
+    base_params: dict,
+    page_no: int,
+) -> tuple[int, list[dict]]:
+    """KAMIS 가격 API의 단일 페이지를 비동기로 조회합니다."""
+    params = {
+        **base_params,
+        "pageNo": str(page_no),
+    }
+
+    async with semaphore:
+        response = await client.get(
+            url,
+            params=params,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        response.raise_for_status()
+        data = response.json()
+
+    if isinstance(data, dict) and "OpenAPI_ServiceResponse" in data:
+        error_info = data["OpenAPI_ServiceResponse"].get("cmmMsgHeader", {})
+        raise RuntimeError(f"KAMIS API 오류: {error_info}")
+
+    body = (
+        data.get("response", {}).get("body", {})
+        if isinstance(data, dict)
+        else {}
+    ) or (data.get("body", {}) if isinstance(data, dict) else {})
+
+    items = _extract_kamis_items(data if isinstance(data, dict) else {})
+    total_count = int(body.get("totalCount") or 0) if isinstance(body, dict) else 0
+
+    return total_count, items
+
+
+def _append_unique_kamis_items(
+    raw_items: list[dict],
+    seen_records: set,
+    all_items: list[dict],
+) -> None:
+    """중복 레코드를 걸러내며 수집 목록에 추가합니다."""
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+
+        record_key = (
+            item.get("exmn_ymd"),
+            item.get("se_cd"),
+            item.get("ctgry_cd"),
+            item.get("item_cd"),
+            item.get("vrty_cd"),
+            item.get("grd_cd"),
+            item.get("sgg_cd"),
+            item.get("mrkt_cd"),
+            item.get("exmn_dd_cnvs_prc"),
+        )
+
+        if record_key in seen_records:
+            continue
+
+        seen_records.add(record_key)
+        all_items.append(item)
+
+
+async def fetch_kamis_three_year_prices(crop_name: str) -> dict:
     """
     KAMIS 최근 3개년 실제 도매가격 수집 및 집계.
 
@@ -274,512 +448,340 @@ async def fetch_kamis_three_year_prices(
 
     미래 가격은 예측하지 않는다.
     """
+    logger.info("KAMIS 3개년 가격 분석 시작: %s", crop_name)
 
-    logger.warning(
-        f"========== KAMIS 3개년 가격 분석 시작: {crop_name} =========="
-    )
-
-    # --------------------------------------------------
-    # 1. 작물명 확인
-    # --------------------------------------------------
     normalized_crop = str(crop_name or "").strip()
+    total_start = time.perf_counter()
 
     if not normalized_crop:
         return {
             "success": False,
-            "message": "작물명이 없습니다."
+            "message": "작물명이 없습니다.",
         }
 
-    # --------------------------------------------------
-    # 2. KAMIS 품목 코드 자동 검색
-    # --------------------------------------------------
-    try:
-        candidates = find_kamis_items(normalized_crop)
+    cached = _KAMIS_PRICE_CACHE.get(normalized_crop)
+    if cached:
+        cached_time, cached_data = cached
+        if time.monotonic() - cached_time < _KAMIS_CACHE_TTL_SECONDS:
+            logger.info(
+                "KAMIS 캐시 사용: %s (%.2f초)",
+                normalized_crop,
+                time.perf_counter() - total_start,
+            )
+            return deepcopy(cached_data)
 
+    # 1. KAMIS 품목 코드 자동 검색
+    try:
+        step_start = time.perf_counter()
+        candidates = find_kamis_items(normalized_crop)
+        logger.info("KAMIS 품목 코드 검색 완료 (%.2f초)", time.perf_counter() - step_start)
     except Exception as e:
         logger.exception("KAMIS 품목 코드 검색 오류")
-
         return {
             "success": False,
-            "message": f"품목 코드 검색 오류: {str(e)}"
+            "message": f"품목 코드 검색 오류: {str(e)}",
         }
 
     if not candidates:
         return {
             "success": False,
-            "message": f"KAMIS 품목 코드가 없습니다: {normalized_crop}"
+            "message": f"KAMIS 품목 코드가 없습니다: {normalized_crop}",
         }
 
-    # --------------------------------------------------
-    # 3. 중품 등급이 존재하는 품목 코드만 확인
-    # --------------------------------------------------
+    # 2. 중품 등급이 존재하는 품목 코드만 확인
     eligible_candidates = []
-
     for candidate in candidates:
-
         valid_pairs = set()
-
         for variety in candidate.get("varieties", []):
-
-            variety_cd = str(
-                variety.get("vrty_cd", "")
-            ).strip()
-
+            variety_cd = str(variety.get("vrty_cd", "")).strip()
             for grade in variety.get("grades", []):
-
-                grade_name = str(
-                    grade.get("grd_nm", "")
-                ).strip()
-
-                grade_cd = str(
-                    grade.get("grd_cd", "")
-                ).strip()
-
+                grade_name = str(grade.get("grd_nm", "")).strip()
+                grade_cd = str(grade.get("grd_cd", "")).strip()
                 if grade_name == "중품" and variety_cd and grade_cd:
-                    valid_pairs.add(
-                        (variety_cd, grade_cd)
-                    )
+                    valid_pairs.add((variety_cd, grade_cd))
 
         if valid_pairs:
             eligible_candidates.append({
                 **candidate,
-                "middle_grade_pairs": valid_pairs
+                "middle_grade_pairs": valid_pairs,
             })
 
     if not eligible_candidates:
         return {
             "success": False,
-            "message": (
-                f"{normalized_crop}에 해당하는 "
-                "KAMIS 중품 등급 코드가 없습니다."
-            )
+            "message": f"{normalized_crop}에 해당하는 KAMIS 중품 등급 코드가 없습니다.",
         }
 
-    # 동일 품목명에 중품 코드가 있는 품목이 여러 개라면
-    # 임의로 선택하지 않는다.
     if len(eligible_candidates) > 1:
-
         ambiguous_codes = [
             f"{item['ctgry_cd']}-{item['item_cd']}"
             for item in eligible_candidates
         ]
-
-        logger.warning(
-            f"KAMIS 품목 코드 선택 불가: {ambiguous_codes}"
-        )
-
+        logger.warning("KAMIS 품목 코드 선택 불가: %s", ambiguous_codes)
         return {
             "success": False,
             "message": (
                 "중품 가격 조회가 가능한 품목 코드가 여러 개입니다. "
                 "품목 코드 선택이 필요합니다."
             ),
-            "candidate_codes": ambiguous_codes
+            "candidate_codes": ambiguous_codes,
         }
 
     codes = eligible_candidates[0]
-
     category_cd = codes["ctgry_cd"]
     item_cd = codes["item_cd"]
     middle_grade_pairs = codes["middle_grade_pairs"]
 
     logger.info(
-        f"KAMIS 코드 선택: "
-        f"작물={normalized_crop}, "
-        f"부류={category_cd}, "
-        f"품목={item_cd}, "
-        f"중품 품종·등급 조합={len(middle_grade_pairs)}개"
+        "KAMIS 코드 선택: 작물=%s, 부류=%s, 품목=%s, 중품 품종·등급 조합=%d개",
+        normalized_crop,
+        category_cd,
+        item_cd,
+        len(middle_grade_pairs),
     )
 
-    # --------------------------------------------------
-    # 4. 최근 3개년 날짜 설정
-    # --------------------------------------------------
-    today = date.today()
-
-    try:
-        start_date = today.replace(year=today.year - 3)
-    except ValueError:
-        # 윤년 2월 29일 예외 처리
-        start_date = today.replace(
-            year=today.year - 3,
-            day=28
-        )
-
+    # 3. 최근 3개년 날짜 설정
+    today = _today_kst()
+    start_date = _safe_year_date(today.year - 3, today.month, today.day) or date(
+        today.year - 3, today.month, 28
+    )
     start_ymd = start_date.strftime("%Y%m%d")
     end_ymd = today.strftime("%Y%m%d")
 
-    logger.info(
-        f"KAMIS 조회 기간: {start_ymd} ~ {end_ymd}"
-    )
+    logger.info("KAMIS 조회 기간: %s ~ %s", start_ymd, end_ymd)
 
-    # --------------------------------------------------
-    # 5. KAMIS API 전체 페이지 수집
-    # --------------------------------------------------
+    # 4. KAMIS API 전체 페이지 수집 (병렬화)
     url = "https://apis.data.go.kr/B552845/perDay/price"
+    base_params = {
+        "serviceKey": SERVICE_KEY,
+        "returnType": "JSON",
+        "numOfRows": str(_KAMIS_PAGE_SIZE),
+        "cond[exmn_ymd::GTE]": start_ymd,
+        "cond[exmn_ymd::LTE]": end_ymd,
+        "cond[se_cd::EQ]": "02",
+        "cond[ctgry_cd::EQ]": category_cd,
+        "cond[item_cd::EQ]": item_cd,
+    }
 
-    num_of_rows = 100
-    page_no = 1
-
-    all_items = []
+    semaphore = asyncio.Semaphore(_KAMIS_CONCURRENCY)
+    all_items: List[Dict[str, Any]] = []
     seen_records = set()
 
     try:
+        fetch_start = time.perf_counter()
         async with httpx.AsyncClient(timeout=30.0) as client:
+            total_count, first_items = await _fetch_kamis_page(
+                client=client,
+                semaphore=semaphore,
+                url=url,
+                base_params=base_params,
+                page_no=1,
+            )
 
-            while True:
-
-                params = {
-                    "serviceKey": SERVICE_KEY,
-                    "returnType": "JSON",
-                    "pageNo": str(page_no),
-                    "numOfRows": str(num_of_rows),
-
-                    "cond[exmn_ymd::GTE]": start_ymd,
-                    "cond[exmn_ymd::LTE]": end_ymd,
-
-                    "cond[se_cd::EQ]": "02",
-                    "cond[ctgry_cd::EQ]": category_cd,
-                    "cond[item_cd::EQ]": item_cd,
-                }
-
-                response = await client.get(
-                    url,
-                    params=params,
-                    headers={
-                        "User-Agent": "Mozilla/5.0"
-                    }
+            if not first_items:
+                logger.info("KAMIS 1페이지 데이터 없음")
+            else:
+                _append_unique_kamis_items(first_items, seen_records, all_items)
+                logger.info(
+                    "KAMIS 수집: 1페이지 / 누적 %d건 / 전체 %d건",
+                    len(all_items),
+                    total_count,
                 )
 
-                response.raise_for_status()
+                if total_count > 0:
+                    total_pages = math.ceil(total_count / _KAMIS_PAGE_SIZE)
+                elif len(first_items) >= _KAMIS_PAGE_SIZE:
+                    total_pages = _KAMIS_FALLBACK_MAX_PAGES
+                else:
+                    total_pages = 1
 
-                data = response.json()
+                if total_pages > 1 and len(first_items) >= _KAMIS_PAGE_SIZE:
+                    tasks = [
+                        _fetch_kamis_page(
+                            client=client,
+                            semaphore=semaphore,
+                            url=url,
+                            base_params=base_params,
+                            page_no=page_no,
+                        )
+                        for page_no in range(2, total_pages + 1)
+                    ]
 
-                # KAMIS API 내부 오류 확인
-                if "OpenAPI_ServiceResponse" in data:
-
-                    error_info = (
-                        data["OpenAPI_ServiceResponse"]
-                        .get("cmmMsgHeader", {})
-                    )
-
-                    raise RuntimeError(
-                        f"KAMIS API 오류: {error_info}"
-                    )
-
-                body = (
-                    data.get("response", {}).get("body", {})
-                    or data.get("body", {})
-                )
-
-                items_container = body.get("items", {})
-                items = items_container.get("item", [])
-
-                if isinstance(items, dict):
-                    items = [items]
-
-                if not items:
-                    logger.info(
-                        f"KAMIS {page_no}페이지 데이터 없음"
-                    )
-                    break
-
-                # 중복 페이지 데이터 방지
-                for item in items:
-
-                    record_key = (
-                        item.get("exmn_ymd"),
-                        item.get("se_cd"),
-                        item.get("ctgry_cd"),
-                        item.get("item_cd"),
-                        item.get("vrty_cd"),
-                        item.get("grd_cd"),
-                        item.get("sgg_cd"),
-                        item.get("mrkt_cd"),
-                        item.get("exmn_dd_cnvs_prc"),
-                    )
-
-                    if record_key in seen_records:
-                        continue
-
-                    seen_records.add(record_key)
-                    all_items.append(item)
-
-                total_count = int(
-                    body.get("totalCount") or 0
-                )
+                    for coro in asyncio.as_completed(tasks):
+                        _, page_items = await coro
+                        if not page_items:
+                            continue
+                        _append_unique_kamis_items(page_items, seen_records, all_items)
 
                 logger.info(
-                    f"KAMIS 수집: "
-                    f"{page_no}페이지 / "
-                    f"누적 {len(all_items)}건 / "
-                    f"전체 {total_count}건"
+                    "KAMIS 전체 페이지 수집 완료 (%.2f초 / 누적 %d건)",
+                    time.perf_counter() - fetch_start,
+                    len(all_items),
                 )
-
-                if total_count > 0 and len(all_items) >= total_count:
-                    break
-
-                if len(items) < num_of_rows:
-                    break
-
-                page_no += 1
-
     except Exception as e:
-        logger.exception(
-            "KAMIS 3개년 가격 데이터 수집 실패"
-        )
-
+        logger.exception("KAMIS 3개년 가격 데이터 수집 실패")
         return {
             "success": False,
-            "message": str(e)
+            "message": str(e),
         }
 
-    logger.warning(
-        f"KAMIS 3개년 원본 수집 완료: {len(all_items)}건"
-    )
-
-    # --------------------------------------------------
-    # 6. 품종별 중품 데이터 필터링 및 날짜 변환
-    # --------------------------------------------------
-    daily_prices = defaultdict(list)
-
-    # 날짜별 실제 조사 건수
-    daily_record_counts = defaultdict(int)
-
-    # 품종별 실제 수집 건수
-    variety_record_counts = defaultdict(int)
+    # 5. 품종별 중품 데이터 필터링 및 날짜 변환
+    aggregate_start = time.perf_counter()
+    daily_prices: Dict[date, List[int]] = defaultdict(list)
+    daily_record_counts: Dict[date, int] = defaultdict(int)
+    variety_record_counts: Dict[str, int] = defaultdict(int)
 
     for item in all_items:
-
-        # 품목 코드 확인
-        if str(item.get("item_cd", "")).strip() != item_cd:
+        if str(item.get("item_cd", "")).strip() != str(item_cd).strip():
             continue
-
-        # 부류 코드 확인
-        if str(item.get("ctgry_cd", "")).strip() != category_cd:
+        if str(item.get("ctgry_cd", "")).strip() != str(category_cd).strip():
             continue
-
-        # 도매 가격 구분 확인
         if str(item.get("se_cd", "")).strip() != "02":
             continue
 
-        variety_cd = str(
-            item.get("vrty_cd", "")
-        ).strip()
+        variety_cd = str(item.get("vrty_cd", "")).strip()
+        grade_cd = str(item.get("grd_cd", "")).strip()
 
-        grade_cd = str(
-            item.get("grd_cd", "")
-        ).strip()
-
-        # 코드표에서 확인한 품종·중품 등급 조합인지 확인
         if (variety_cd, grade_cd) not in middle_grade_pairs:
             continue
 
-        # 조사일
         raw_date = item.get("exmn_ymd")
-
-        # kg 환산 가격
         raw_price = item.get("exmn_dd_cnvs_prc")
-
         if not raw_date or raw_price is None:
             continue
 
         try:
             price = _parse_price(raw_price)
-
             if price is None or price <= 0:
                 continue
 
-            date_text = str(raw_date).strip().replace("/", "-")
-
-            if len(date_text) == 8 and date_text.isdigit():
-
-                price_date = date(
-                    int(date_text[:4]),
-                    int(date_text[4:6]),
-                    int(date_text[6:8])
-                )
-
-            else:
-                price_date = date.fromisoformat(
-                    date_text[:10]
-                )
-
-            # 조회 기간 외 데이터 제외
-            if not start_date <= price_date <= today:
+            price_date = _parse_iso_or_ymd_date(raw_date)
+            if price_date is None or not (start_date <= price_date <= today):
                 continue
 
             daily_prices[price_date].append(price)
-
             daily_record_counts[price_date] += 1
-
             variety_record_counts[variety_cd] += 1
-
         except (ValueError, TypeError) as e:
-
             logger.warning(
-                f"KAMIS 가격 변환 실패: "
-                f"날짜={raw_date}, 가격={raw_price}, 오류={e}"
+                "KAMIS 가격 변환 실패: 날짜=%s, 가격=%s, 오류=%s",
+                raw_date,
+                raw_price,
+                e,
             )
-
             continue
 
     if not daily_prices:
         return {
             "success": False,
-            "message": (
-                "최근 3년간 조회 조건에 해당하는 "
-                "중품 가격 데이터가 없습니다."
-            ),
-            "collected_count": len(all_items)
+            "message": "최근 3년간 조회 조건에 해당하는 중품 가격 데이터가 없습니다.",
+            "collected_count": len(all_items),
         }
 
-    # --------------------------------------------------
-    # 7. 날짜별 전국 수집 시장 평균
-    # --------------------------------------------------
+    logger.info("KAMIS 데이터 필터링 완료 (%.2f초)", time.perf_counter() - aggregate_start)
+
+    # 6. 날짜별 전국 수집 시장 평균
     daily_averages = {
-        price_date: round(
-            sum(prices) / len(prices)
-        )
+        price_date: round(sum(prices) / len(prices))
         for price_date, prices in daily_prices.items()
     }
 
-    # --------------------------------------------------
-    # 8. 연월별 평균가격 계산
-    # --------------------------------------------------
-    monthly_data = defaultdict(list)
-
+    # 7. 연월별 평균가격 계산
+    monthly_data: Dict[str, List[int]] = defaultdict(list)
     for price_date, daily_price in daily_averages.items():
-
         month_key = price_date.strftime("%Y-%m")
-
         monthly_data[month_key].append(daily_price)
 
-    monthly_averages = []
-
-    for month_key in sorted(monthly_data.keys()):
-
-        prices = monthly_data[month_key]
-
-        monthly_averages.append({
+    monthly_averages = [
+        {
             "month": month_key,
-            "average_price": round(
-                sum(prices) / len(prices)
-            ),
-            "observed_days": len(prices)
-        })
+            "average_price": round(sum(monthly_data[month_key]) / len(monthly_data[month_key])),
+            "observed_days": len(monthly_data[month_key]),
+        }
+        for month_key in sorted(monthly_data.keys())
+    ]
 
-    # --------------------------------------------------
-    # 9. 3개년 월별 계절 패턴 계산
-    # --------------------------------------------------
-    seasonal_data = defaultdict(list)
-
+    # 8. 3개년 월별 계절 패턴 계산
+    seasonal_data: Dict[int, List[int]] = defaultdict(list)
     for month_info in monthly_averages:
+        month_number = int(month_info["month"].split("-")[1])
+        seasonal_data[month_number].append(month_info["average_price"])
 
-        month_number = int(
-            month_info["month"].split("-")[1]
-        )
-
-        seasonal_data[month_number].append(
-            month_info["average_price"]
-        )
-
-    seasonal_monthly_averages = []
-
-    for month_number in range(1, 13):
-
-        prices = seasonal_data.get(month_number, [])
-
-        if not prices:
-            continue
-
-        seasonal_monthly_averages.append({
+    seasonal_monthly_averages = [
+        {
             "month": month_number,
             "average_price": round(
-                sum(prices) / len(prices)
+                sum(seasonal_data[month_number]) / len(seasonal_data[month_number])
             ),
-            "years_observed": len(prices)
-        })
+            "years_observed": len(seasonal_data[month_number]),
+        }
+        for month_number in range(1, 13)
+        if seasonal_data.get(month_number)
+    ]
 
-    # --------------------------------------------------
-    # 10. 최신 실제 가격 확인
-    # --------------------------------------------------
+    # 9. 최신 실제 가격 확인
     latest_date = max(daily_averages.keys())
-
     latest_price = daily_averages[latest_date]
 
-    logger.warning(
-        f"KAMIS 3개년 분석 완료: "
-        f"원본={len(all_items)}건, "
-        f"중품={sum(len(v) for v in daily_prices.values())}건, "
-        f"가격 조사일={len(daily_averages)}일, "
-        f"최신 가격={latest_price}원/kg"
+    logger.info(
+        "KAMIS 3개년 분석 완료: 원본=%d건, 중품=%d건, 가격 조사일=%d일, 최신 가격=%d원/kg",
+        len(all_items),
+        sum(len(v) for v in daily_prices.values()),
+        len(daily_averages),
+        latest_price,
     )
 
-    return {
+    result = {
         "success": True,
-
         "crop_name": normalized_crop,
-
         "ctgry_cd": category_cd,
         "item_cd": item_cd,
-
         "start_date": start_date.isoformat(),
         "end_date": today.isoformat(),
-
         "collected_count": len(all_items),
-
-        "valid_price_count": sum(
-            len(prices)
-            for prices in daily_prices.values()
-        ),
-
+        "valid_price_count": sum(len(prices) for prices in daily_prices.values()),
         "observed_days": len(daily_averages),
-
         "latest_date": latest_date.isoformat(),
         "current_price": latest_price,
-
-        # 날짜별 평균가격
         "daily_averages": {
             d.isoformat(): price
             for d, price in sorted(daily_averages.items())
         },
-
-        # 연월별 평균가격
         "monthly_averages": monthly_averages,
-
-        # 1~12월 계절별 평균가격
         "seasonal_monthly_averages": seasonal_monthly_averages,
-
-        # 품종별 수집 건수
-        "variety_record_counts": dict(
-            variety_record_counts
-        ),
-
+        "variety_record_counts": dict(variety_record_counts),
         "market_name": "전국 주요 도매시장 수집 데이터 평균",
-
         "unit": "원/kg",
-
         "price_scope": (
             "품종 미지정: 코드표에서 확인된 중품 품종의 "
             "수집 가격을 통합 집계"
         ),
-
-        "forecast_available": False
+        "forecast_available": False,
     }
+
+    _KAMIS_PRICE_CACHE[normalized_crop] = (
+        time.monotonic(),
+        deepcopy(result),
+    )
+
+    return result
 
 
 async def fetch_and_calculate_market_prediction(
-    db: Session,
+    db: Optional[Session] = None,
     crop_name: Optional[str] = None,
     estimated_harvest_date: Optional[str] = None,
-    expected_yield_kg: Optional[float] = None
+    expected_yield_kg: Optional[float] = None,
 ) -> dict:
     """
-    KAMIS 최근 3개년 일별 가격 데이터를 기반으로
-    최근 시세와 3개년 가격 분석을 함께 반환한다.
-    """
+    KAMIS 최근 3개년 일별 가격을 이용해
+    최근 시세, 3개년 통계, 수확 시기별 가격 추정,
+    예상 매출을 계산한다.
 
-    # 1. 작물명 확인
+    가격 추정 방식:
+    과거 3개년의 예상 수확일 전후 15일 가격을
+    연도별 평균한 뒤, 연도별 평균의 평균을 계산한다.
+    """
     if not crop_name or not crop_name.strip():
         return {
             "success": False,
@@ -787,16 +789,13 @@ async def fetch_and_calculate_market_prediction(
             "current_market": None,
             "recent_market": None,
             "three_year_analysis": None,
-            "daily_prices": []
+            "daily_prices": [],
         }
 
     resolved_crop_name = crop_name.strip()
 
     try:
-        # 2. KAMIS 최근 3개년 일별 가격 수집
-        price_result = await fetch_kamis_three_year_prices(
-            resolved_crop_name
-        )
+        price_result = await fetch_kamis_three_year_prices(resolved_crop_name)
 
         if not price_result.get("success"):
             return {
@@ -804,25 +803,22 @@ async def fetch_and_calculate_market_prediction(
                 "crop_name": resolved_crop_name,
                 "message": price_result.get(
                     "message",
-                    "KAMIS 가격 데이터를 가져오지 못했습니다."
+                    "KAMIS 가격 데이터를 가져오지 못했습니다.",
                 ),
                 "current_market": None,
                 "recent_market": None,
                 "three_year_analysis": None,
-                "daily_prices": []
+                "daily_prices": [],
             }
 
-        # 3. 일별 가격 데이터 변환
         daily_prices = [
             {
                 "date": date.fromisoformat(date_text),
-                "price": float(price)
+                "price": float(price),
             }
-            for date_text, price
-            in price_result["daily_averages"].items()
+            for date_text, price in price_result["daily_averages"].items()
             if price is not None and float(price) > 0
         ]
-
         daily_prices.sort(key=lambda x: x["date"])
 
         if not daily_prices:
@@ -833,28 +829,23 @@ async def fetch_and_calculate_market_prediction(
                 "current_market": None,
                 "recent_market": None,
                 "three_year_analysis": None,
-                "daily_prices": []
+                "daily_prices": [],
             }
 
-        # 4. 가장 최근 조사일 가격
+        prices_by_year: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for item in daily_prices:
+            prices_by_year[item["date"].year].append(item)
+
         latest = daily_prices[-1]
         latest_date = latest["date"]
         current_price = latest["price"]
-
-        # 직전 조사일 가격
-        previous_price = (
-            daily_prices[-2]["price"]
-            if len(daily_prices) >= 2
-            else None
-        )
+        previous_price = daily_prices[-2]["price"] if len(daily_prices) >= 2 else None
 
         diff_percent = None
-
         if previous_price and previous_price > 0:
             diff_percent = round(
-                (current_price - previous_price)
-                / previous_price * 100,
-                2
+                (current_price - previous_price) / previous_price * 100,
+                2,
             )
 
         current_market = {
@@ -862,33 +853,21 @@ async def fetch_and_calculate_market_prediction(
             "current_price": current_price,
             "previous_price": previous_price,
             "diff_percent": diff_percent,
-            "unit": "원/kg"
+            "unit": "원/kg",
         }
 
-        # 5. 최근 7일 / 30일 시세 분석
-        recent_market = {}
-
+        recent_market: Dict[str, Optional[Dict[str, Any]]] = {}
         for period in (7, 30):
             start_date = latest_date - timedelta(days=period - 1)
-
             period_prices = [
                 item for item in daily_prices
                 if start_date <= item["date"] <= latest_date
             ]
 
             if period_prices:
-                highest = max(
-                    period_prices,
-                    key=lambda x: x["price"]
-                )
-                lowest = min(
-                    period_prices,
-                    key=lambda x: x["price"]
-                )
-
-                average_price = sum(
-                    item["price"] for item in period_prices
-                ) / len(period_prices)
+                highest = max(period_prices, key=lambda x: x["price"])
+                lowest = min(period_prices, key=lambda x: x["price"])
+                average_price = sum(item["price"] for item in period_prices) / len(period_prices)
 
                 recent_market[f"{period}_days"] = {
                     "start_date": start_date.isoformat(),
@@ -898,21 +877,13 @@ async def fetch_and_calculate_market_prediction(
                     "highest_price": highest["price"],
                     "highest_date": highest["date"].isoformat(),
                     "lowest_price": lowest["price"],
-                    "lowest_date": lowest["date"].isoformat()
+                    "lowest_date": lowest["date"].isoformat(),
                 }
             else:
                 recent_market[f"{period}_days"] = None
 
-        # 6. 최근 3개년 전체 최고가 / 최저가
-        three_year_highest = max(
-            daily_prices,
-            key=lambda x: x["price"]
-        )
-
-        three_year_lowest = min(
-            daily_prices,
-            key=lambda x: x["price"]
-        )
+        three_year_highest = max(daily_prices, key=lambda x: x["price"])
+        three_year_lowest = min(daily_prices, key=lambda x: x["price"])
 
         three_year_analysis = {
             "start_date": price_result["start_date"],
@@ -920,73 +891,138 @@ async def fetch_and_calculate_market_prediction(
             "collected_count": price_result["collected_count"],
             "valid_price_count": price_result["valid_price_count"],
             "observed_days": len(daily_prices),
-
             "highest_price": three_year_highest["price"],
             "highest_date": three_year_highest["date"].isoformat(),
-
             "lowest_price": three_year_lowest["price"],
             "lowest_date": three_year_lowest["date"].isoformat(),
-
             "monthly_averages": price_result["monthly_averages"],
-            "seasonal_monthly_averages": price_result[
-                "seasonal_monthly_averages"
-            ],
-
-            "variety_record_counts": price_result.get(
-                "variety_record_counts", {}
-            ),
-            "price_scope": price_result.get("price_scope")
+            "seasonal_monthly_averages": price_result["seasonal_monthly_averages"],
+            "variety_record_counts": price_result.get("variety_record_counts", {}),
+            "price_scope": price_result.get("price_scope"),
         }
 
-        # 7. 화면 차트용 일별 데이터
+        predicted_harvest_price = None
+        predicted_revenue = None
+        forecast_available = False
+        forecast_info = None
+
+        if estimated_harvest_date:
+            normalized_date = (
+                estimated_harvest_date
+                .replace("년", "-")
+                .replace("월", "-")
+                .replace("일", "")
+            )
+            normalized_date = "".join(normalized_date.split()).split("T")[0]
+
+            try:
+                target_date = date.fromisoformat(normalized_date)
+                yearly_price_groups: Dict[int, Dict[str, Any]] = {}
+                historical_years = sorted(
+                    year for year in prices_by_year if year < target_date.year
+                )
+
+                for year in historical_years:
+                    reference_date = _safe_year_date(
+                        year, target_date.month, target_date.day
+                    )
+                    if reference_date is None:
+                        continue
+
+                    window_start = reference_date - timedelta(days=15)
+                    window_end = reference_date + timedelta(days=15)
+
+                    matching_prices = [
+                        item["price"]
+                        for item in prices_by_year.get(year, [])
+                        if window_start <= item["date"] <= window_end
+                    ]
+
+                    if matching_prices:
+                        yearly_price_groups[year] = {
+                            "average_price": sum(matching_prices) / len(matching_prices),
+                            "observed_days": len(matching_prices),
+                        }
+
+                if len(yearly_price_groups) >= 2:
+                    yearly_averages = [
+                        data["average_price"] for data in yearly_price_groups.values()
+                    ]
+                    predicted_harvest_price = round(
+                        sum(yearly_averages) / len(yearly_averages)
+                    )
+
+                    if expected_yield_kg is not None and expected_yield_kg > 0:
+                        predicted_revenue = round(predicted_harvest_price * expected_yield_kg)
+
+                    forecast_available = True
+                    forecast_info = {
+                        "method": "historical_seasonal_average",
+                        "window_days": 15,
+                        "historical_years": list(yearly_price_groups.keys()),
+                        "yearly_averages": {
+                            str(year): round(data["average_price"], 2)
+                            for year, data in yearly_price_groups.items()
+                        },
+                        "observed_days": sum(
+                            data["observed_days"] for data in yearly_price_groups.values()
+                        ),
+                        "description": (
+                            "과거 각 연도의 예상 수확일 전후 15일 "
+                            "평균 가격을 연도별로 계산한 후 평균한 "
+                            "계절성 기반 가격 추정치입니다."
+                        ),
+                    }
+            except ValueError:
+                logger.warning("예상 수확일 형식 오류: %s", estimated_harvest_date)
+
         chart_daily_prices = [
             {
                 "date": item["date"].isoformat(),
-                "price": item["price"]
+                "price": item["price"],
             }
             for item in daily_prices
         ]
 
-        # 8. 최종 결과
+        seven_days_info = recent_market.get("7_days")
+        week_before_price = (
+            seven_days_info.get("average_price")
+            if isinstance(seven_days_info, dict)
+            else None
+        )
+
         return {
             "success": True,
             "crop_name": resolved_crop_name,
-
             "estimated_harvest_date": estimated_harvest_date,
             "expected_yield_kg": expected_yield_kg,
-
-            # 최신 시세
             "current_market": current_market,
-
-            # 최근 7일 / 30일 분석
             "recent_market": recent_market,
-
-            # 3개년 분석
             "three_year_analysis": three_year_analysis,
-
-            # 일별 차트 데이터
             "daily_prices": chart_daily_prices,
-
-            # 기존 UI 호환용 필드
             "current_price": current_price,
             "diff_percent": diff_percent,
-            "week_before_price": recent_market.get(
-                "7_days", {}
-            ).get("average_price") if recent_market.get("7_days") else None,
-
-            # 아직 미래 가격 예측 모델은 없으므로 None
-            "predicted_harvest_price": None,
-            "predicted_revenue": None,
+            "week_before_price": week_before_price,
+            "predicted_harvest_price": predicted_harvest_price,
+            "predicted_revenue": predicted_revenue,
+            "forecast_available": forecast_available,
+            "forecast_type": (
+                "historical_seasonal_estimate"
+                if forecast_available
+                else None
+            ),
+            "forecast_info": forecast_info,
             "next_week_price": None,
             "optimal_date": None,
-
-            "forecast_available": False,
-            "message": "최근 시세 및 최근 3개년 가격 분석이 완료되었습니다."
+            "message": (
+                "과거 계절별 가격을 이용한 수확 시기 가격 추정이 완료되었습니다."
+                if forecast_available
+                else "최근 시세 및 3개년 분석은 완료되었으나, 수확 시기 가격을 추정할 과거 자료가 부족합니다."
+            ),
         }
 
     except Exception as e:
-        print(f"KAMIS 시장 가격 분석 오류: {str(e)}")
-
+        logger.exception("KAMIS 시장 가격 분석 오류")
         return {
             "success": False,
             "crop_name": resolved_crop_name,
@@ -994,417 +1030,204 @@ async def fetch_and_calculate_market_prediction(
             "current_market": None,
             "recent_market": None,
             "three_year_analysis": None,
-            "daily_prices": []
+            "daily_prices": [],
         }
 
-# async def fetch_and_calculate_market_prediction(
-#     db: Session,
-#     crop_name: Optional[str] = None,
-#     estimated_harvest_date: Optional[str] = None,
-#     expected_yield_kg: Optional[float] = None
-# ) -> dict:
-#     """
-#     KAMIS 일별 도매가격 API를 이용해
-#     토마토 중품의 실제 가격 데이터를 수집하고
-#     최신 가격 및 과거 가격 변동을 계산한다.
-
-#     현재 단계에서는 미래 가격을 임의로 예측하지 않는다.
-#     """
-
-#     logger.warning("🔥🔥🔥 새로운 KAMIS 가격 분석 함수 실행됨 🔥🔥🔥")
-#     # --------------------------------------------------
-#     # 1. 분석할 작물 확인
-#     # --------------------------------------------------
-#     resolved_crop_name = (crop_name or "").strip()
-
-#     if not resolved_crop_name:
-#         return {
-#             "success": False,
-#             "crop_name": None,
-#             "recommended_timing": "분석할 작물 정보가 없습니다.",
-#             "immediate_sell_price": 0,
-#             "stored_sell_price": 0,
-#             "current_price": None,
-#             "unit": "원/kg",
-#             "market_name": "전국 주요 도매시장",
-#             "advice": "작물 정보 없음",
-#             "description": "분석할 작물 정보가 없습니다.",
-#             "peak_price": None,
-#             "next_week_price": None,
-#             "diff_percent": 0.0,
-#             "optimal_date": "확인 불가",
-#         }
-
-   
-#     # --------------------------------------------------
-#     # 2. 작물별 KAMIS 표준 코드 자동 검색
-#     # --------------------------------------------------
-
-#     codes = find_kamis_item(resolved_crop_name)
-
-#     if not codes:
-#         logger.warning(
-#             f"KAMIS 품목 코드 검색 실패: {resolved_crop_name}"
-#         )
-
-#         return {
-#             "success": False,
-#             "crop_name": resolved_crop_name,
-#             "recommended_timing": "등록된 KAMIS 품목 코드가 없습니다.",
-#             "immediate_sell_price": None,
-#             "stored_sell_price": None,
-#             "current_price": None,
-#             "unit": "원/kg",
-#             "market_name": None,
-#             "advice": "품목 코드 검색 실패",
-#             "description": (
-#                 f"'{resolved_crop_name}'에 해당하는 "
-#                 "KAMIS 품목 코드를 찾을 수 없습니다."
-#             ),
-#             "peak_price": None,
-#             "next_week_price": None,
-#             "diff_percent": None,
-#             "optimal_date": "확인 불가",
-#         }
-
-#     # 가격 API 구분 코드
-#     codes["se_cd"] = "02"
-
-#     logger.info(
-#         f"KAMIS 품목 코드 검색 성공: "
-#         f"작물={resolved_crop_name}, "
-#         f"부류={codes['ctgry_cd']}, "
-#         f"품목={codes['item_cd']}, "
-#         f"품종 수={len(codes['varieties'])}"
-#     )
-
-#     # --------------------------------------------------
-#     # 3. 조회 기간 설정: 최근 1년
-#     # --------------------------------------------------
-#     today = date.today()
-#     start_date = today - timedelta(days=365)
-
-#     url = "https://apis.data.go.kr/B552845/perDay/price"
-
-#     num_of_rows = 50
-#     page_no = 1
-#     all_items = []
-
-#     # --------------------------------------------------
-#     # 4. KAMIS 일별 가격 API 호출
-#     # --------------------------------------------------
-#     try:
-#         async with httpx.AsyncClient(timeout=30.0) as client:
-
-#             while True:
-
-#                 params = {
-#                     "serviceKey": SERVICE_KEY,
-#                     "returnType": "JSON",
-#                     "pageNo": str(page_no),
-#                     "numOfRows": str(num_of_rows),
-
-#                     "cond[exmn_ymd::GTE]": start_date.strftime("%Y%m%d"),
-#                     "cond[exmn_ymd::LTE]": today.strftime("%Y%m%d"),
-
-#                     "cond[se_cd::EQ]": codes["se_cd"],
-#                     "cond[ctgry_cd::EQ]": codes["ctgry_cd"],
-#                     "cond[item_cd::EQ]": codes["item_cd"],
-#                 }
-
-#                 # response = await client.get(url, params=params)
-#                 response = await client.get(url, params=params, headers={"User-Agent":"Mozila/5.0"})
-#                 # 실제 요청 URL에서 인증키만 가리고 출력
-#                 safe_url = re.sub(
-#                     r'(serviceKey=)[^&]*',
-#                     r'\1[REDACTED]',
-#                     str(response.request.url)
-#                 )
-
-#                 response.raise_for_status()
-
-#                 data = response.json()
-
-#                 # KAMIS API 오류 응답 확인
-#                 if "OpenAPI_ServiceResponse" in data:
-#                     error_info = (
-#                         data["OpenAPI_ServiceResponse"]
-#                         .get("cmmMsgHeader", {})
-#                     )
-
-#                     logger.error(
-#                         f"KAMIS API 내부 오류: "
-#                         f"{error_info.get('errMsg')}, "
-#                         f"코드: {error_info.get('returnReasonCode')}"
-#                     )
-
-#                     raise RuntimeError(
-#                         f"KAMIS API 오류: {error_info}"
-#                     )
-
-#                 # 정상 응답 데이터 추출
-#                 body = (
-#                     data.get("response", {}).get("body", {})
-#                     or data.get("body", {})
-#                 )
-
-#                 items_container = body.get("items", {})
-#                 items = items_container.get("item", [])
-
-#                 if isinstance(items, dict):
-#                     items = [items]
-
-#                 logger.info("========== KAMIS API 응답 디버깅 ==========")
-#                 logger.info(f"HTTP 상태: {response.status_code}")
-#                 logger.info(f"응답 최상위 키: {list(data.keys())}")
-#                 logger.info(f"응답 body 키: {list(body.keys())}")
-#                 logger.info(f"전체 데이터 건수: {body.get('totalCount')}")
-#                 logger.info(f"현재 페이지 데이터 건수: {len(items)}")
-
-#                 if items:
-#                     logger.info(f"첫 번째 데이터: {items[0]}")
-
-#                 logger.info("============================================")
-                
-#                 all_items.extend(items)
-
-#                 total_count = int(body.get("totalCount", 0))
-
-#                 logger.info(
-#                     f"KAMIS 가격 데이터 수집: "
-#                     f"{page_no}페이지 / {len(all_items)}건"
-#                 )
-
-#                 if total_count == 0 or len(all_items) >= total_count:
-#                     break
-
-#                 page_no += 1
-
-#     except Exception as e:
-#         logger.exception("KAMIS 일별 가격 API 오류")
-
-#         return {
-#             "success": False,
-#             "crop_name": resolved_crop_name,
-#             "recommended_timing": "KAMIS 가격 데이터를 가져오지 못했습니다.",
-#             "immediate_sell_price": 0,
-#             "stored_sell_price": 0,
-#             "current_price": None,
-#             "unit": "원/kg",
-#             "market_name": "전국 주요 도매시장",
-#             "advice": "API 통신 오류",
-#             "description": str(e),
-#             "peak_price": None,
-#             "next_week_price": None,
-#             "diff_percent": 0.0,
-#             "optimal_date": "확인 불가",
-#         }
-
-#     # --------------------------------------------------
-#     # 5. 날짜별 kg 환산가격 정리
-#     # --------------------------------------------------
-        
-#     daily_prices = {}
-
-#     logger.warning(f"🔥 KAMIS 전체 수집 데이터: {len(all_items)}건")
-
-#     for index, item in enumerate(all_items):
-
-#         # 처음 3개 원본 데이터만 확인
-#         if index < 3:
-#             logger.warning(
-#                 f"KAMIS 원본 데이터 {index + 1}: "
-#                 f"등급={item.get('grd_cd')}, "
-#                 f"날짜={item.get('exmn_ymd')}, "
-#                 f"가격={item.get('exmn_dd_cnvs_prc')}"
-#             )
-
-#         # 실제 응답의 등급명이 중품인 데이터만 사용
-#         if str(item.get("grd_nm", "")).strip() != "중품":
-#             continue
-
-#         # 현재 조회한 작물과 일치하는 데이터인지 확인
-#         if str(item.get("item_cd", "")).strip() != codes["item_cd"]:
-#             continue
-
-#         raw_date = item.get("exmn_ymd")
-#         raw_price = item.get("exmn_dd_cnvs_prc")
-
-#         if not raw_date or raw_price is None:
-#             continue
-
-#         try:
-#             price = _parse_price(raw_price)
-
-#             if price is None or price <= 0:
-#                 continue
-
-#             # 조사일자 형식 정리
-#             date_text = str(raw_date).strip().replace("/", "-")
-
-#             if len(date_text) == 8 and date_text.isdigit():
-#                 # 20261201 형식
-#                 price_date = date(
-#                     int(date_text[:4]),
-#                     int(date_text[4:6]),
-#                     int(date_text[6:8])
-#                 )
-#             else:
-#                 # 2026-12-01 형식
-#                 price_date = date.fromisoformat(date_text[:10])
-
-#             daily_prices.setdefault(price_date, []).append(price)
-
-#         except (ValueError, TypeError) as e:
-#             logger.warning(f"KAMIS 데이터 변환 실패: 날짜={raw_date}, 오류={e}")
-#             continue
-
-#     logger.warning(
-#         f"🔥 KAMIS 날짜별 가격 데이터 생성 완료: {len(daily_prices)}일"
-#     )
-
-
-#     # --------------------------------------------------
-#     # 6. 가격 데이터 존재 여부 확인
-#     # --------------------------------------------------
-#     if not daily_prices:
-#         return {
-#             "success": False,
-#             "crop_name": resolved_crop_name,
-#             "recommended_timing": "해당 등급의 가격 데이터가 없습니다.",
-#             "immediate_sell_price": 0,
-#             "stored_sell_price": 0,
-#             "current_price": None,
-#             "unit": "원/kg",
-#             "market_name": "전국 주요 도매시장",
-#             "advice": "가격 데이터 없음",
-#             "description": "조회 기간 내 토마토 중품 가격 데이터가 없습니다.",
-#             "peak_price": None,
-#             "next_week_price": None,
-#             "diff_percent": 0.0,
-#             "optimal_date": "확인 불가",
-#         }
-
-#     # --------------------------------------------------
-#     # 7. 같은 날짜의 전국 주요 시장 평균 계산
-#     # --------------------------------------------------
-#     daily_averages = {
-#         price_date: round(sum(prices) / len(prices))
-#         for price_date, prices in daily_prices.items()
-#     }
-
-#     latest_date = max(daily_averages.keys())
-#     current_price = daily_averages[latest_date]
-
-#     # --------------------------------------------------
-#     # 8. 이전 조사일 가격 계산
-#     # --------------------------------------------------
-#     previous_dates = sorted(
-#         [d for d in daily_averages if d < latest_date]
-#     )
-
-#     day_before_price = None
-
-#     if previous_dates:
-#         day_before_price = daily_averages[previous_dates[-1]]
-
-#     # --------------------------------------------------
-#     # 9. 약 7일 전 가격 계산
-#     # --------------------------------------------------
-#     target_week_date = latest_date - timedelta(days=7)
-
-#     week_dates = [
-#         d for d in daily_averages
-#         if d <= target_week_date
-#     ]
-
-#     week_before_price = None
-
-#     if week_dates:
-#         nearest_week_date = max(week_dates)
-
-#         # 너무 오래된 데이터는 7일 전 가격으로 사용하지 않음
-#         if (target_week_date - nearest_week_date).days <= 3:
-#             week_before_price = daily_averages[nearest_week_date]
-
-#     # --------------------------------------------------
-#     # 10. 실제 가격 변동률 계산
-#     # --------------------------------------------------
-#     if day_before_price and day_before_price > 0:
-#         diff_percent = round(
-#             ((current_price - day_before_price) / day_before_price) * 100,
-#             1,
-#         )
-#     else:
-#         diff_percent = None
-
-#     # --------------------------------------------------
-#     # 11. 실제 가격 흐름 설명
-#     # --------------------------------------------------
-#     if diff_percent is not None:
-#         if diff_percent > 0:
-#             advice = "전일 대비 가격 상승"
-#         elif diff_percent < 0:
-#             advice = "전일 대비 가격 하락"
-#         else:
-#             advice = "전일 대비 가격 보합"
-#     else:
-#         advice = "비교 데이터 없음"
-
-#     # 설명 문구 생성
-#     latest_date_text = latest_date.strftime("%Y-%m-%d")
-
-#     description = (
-#         f"{latest_date_text} 기준 "
-#         f"{resolved_crop_name} 중품의 "
-#         f"전국 주요 도매시장 평균 가격은 "
-#         f"{current_price:,.0f}원/kg입니다."
-#     )
-
-#     if diff_percent is not None:
-#         description += (
-#             f" 직전 조사일 대비 {diff_percent}% 변동했습니다."
-#         )
-#     else:
-#         description += (
-#             " 직전 조사일 가격 데이터가 없어 "
-#             "변동률을 계산할 수 없습니다."
-#         )
-
-
-#     # --------------------------------------------------
-#     # 12. 결과 반환
-#     # --------------------------------------------------
-#     return {
-#         "success": True,
-#         "crop_name": resolved_crop_name,
-
-#         "recommended_timing": (
-#             "실제 가격 데이터 수집 완료. "
-#             "미래 가격 예측 모델은 아직 연결되지 않았습니다."
-#         ),
-
-#         "immediate_sell_price": current_price,
-
-#         # 아직 보관 후 판매가격을 예측하지 않으므로 None
-#         "stored_sell_price": None,
-
-#         "current_price": current_price,
-#         "week_before_price": week_before_price,
-
-#         "unit": "원/kg",
-#         "market_name": "전국 주요 도매시장 평균",
-
-#         "advice": advice,
-#         "description": description,
-
-#         # 미래 예측값은 임의로 만들지 않음
-#         "peak_price": None,
-#         "next_week_price": None,
-
-#         "diff_percent": diff_percent,
-#         "optimal_date": "예측 모델 연결 전",
-
-#         # 실제 데이터 기준일
-#         "price_date": latest_date_text,
-#     }
+
+def _build_year_price_index(
+    records: list[dict],
+) -> tuple[list[date], list[float]]:
+    """연도별 가격 목록을 날짜순 정렬하고 누적합 배열을 생성합니다."""
+    ordered_records = sorted(records, key=lambda x: x["date"])
+    sorted_dates = [item["date"] for item in ordered_records]
+    prefix_sums = [0.0] * (len(ordered_records) + 1)
+
+    for idx, item in enumerate(ordered_records):
+        prefix_sums[idx + 1] = prefix_sums[idx] + item["price"]
+
+    return sorted_dates, prefix_sums
+
+
+def _query_window_stats(
+    sorted_dates: list[date],
+    prefix_sums: list[float],
+    window_start: date,
+    window_end: date,
+) -> tuple[int, float]:
+    """정렬된 날짜 배열과 누적합으로 [window_start, window_end] 건수와 평균을 계산합니다."""
+    left_idx = bisect_left(sorted_dates, window_start)
+    right_idx = bisect_right(sorted_dates, window_end)
+    count = right_idx - left_idx
+
+    if count <= 0:
+        return 0, 0.0
+
+    total = prefix_sums[right_idx] - prefix_sums[left_idx]
+    return count, total / count
+
+
+def backtest_seasonal_price_model(
+    daily_prices: list,
+    test_year: int = 2026,
+    window_days: int = 15,
+    min_history_years: int = 2,
+    min_observations: int = 5,
+    min_year_records: int = 200,
+) -> dict:
+    """
+    과거 계절성 가격 추정 모델의 백테스트.
+
+    예측:
+        test_year 이전 연도의 동일 월·일 ± window_days
+        평균 가격을 연도별로 계산한 뒤 평균.
+
+    실제값:
+        test_year의 동일 월·일 ± window_days
+        실제 평균 가격.
+
+    test_year의 가격은 예측 계산에 절대 사용하지 않는다.
+    """
+    normalized_prices = []
+
+    for item in daily_prices:
+        try:
+            item_date = item["date"]
+            if isinstance(item_date, str):
+                item_date = date.fromisoformat(item_date)
+
+            price = float(item["price"])
+            if price > 0:
+                normalized_prices.append({
+                    "date": item_date,
+                    "price": price,
+                })
+        except (ValueError, TypeError, KeyError):
+            continue
+
+    yearly_data: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for item in normalized_prices:
+        yearly_data[item["date"].year].append(item)
+
+    historical_years = sorted([
+        year
+        for year, records in yearly_data.items()
+        if year < test_year and len(records) >= min_year_records
+    ])
+
+    if len(historical_years) < min_history_years:
+        return {
+            "success": False,
+            "message": "백테스트에 필요한 과거 연도 데이터가 부족합니다.",
+            "historical_years": historical_years,
+            "test_year": test_year,
+        }
+
+    year_indexes = {
+        year: _build_year_price_index(records)
+        for year, records in yearly_data.items()
+    }
+
+    test_dates = sorted([
+        item["date"]
+        for item in yearly_data.get(test_year, [])
+    ])
+
+    if not test_dates:
+        return {
+            "success": False,
+            "message": f"{test_year}년 실제 가격 데이터가 없습니다.",
+        }
+
+    test_dates_sorted, test_prefix = year_indexes.get(
+        test_year, ([], [0.0])
+    )
+
+    results = []
+
+    for target_date in test_dates:
+        actual_start = target_date - timedelta(days=window_days)
+        actual_end = target_date + timedelta(days=window_days)
+
+        actual_count, actual_price = _query_window_stats(
+            test_dates_sorted,
+            test_prefix,
+            actual_start,
+            actual_end,
+        )
+
+        if actual_count < min_observations or actual_price <= 0:
+            continue
+
+        yearly_averages: Dict[int, float] = {}
+
+        for year in historical_years:
+            reference_date = _safe_year_date(
+                year, target_date.month, target_date.day
+            )
+            if reference_date is None:
+                continue
+
+            history_start = reference_date - timedelta(days=window_days)
+            history_end = reference_date + timedelta(days=window_days)
+
+            history_dates, history_prefix = year_indexes[year]
+            history_count, history_avg = _query_window_stats(
+                history_dates,
+                history_prefix,
+                history_start,
+                history_end,
+            )
+
+            if history_count >= min_observations:
+                yearly_averages[year] = history_avg
+
+        if len(yearly_averages) < min_history_years:
+            continue
+
+        predicted_price = sum(yearly_averages.values()) / len(yearly_averages)
+        error = predicted_price - actual_price
+
+        results.append({
+            "target_date": target_date.isoformat(),
+            "predicted_price": round(predicted_price, 2),
+            "actual_price": round(actual_price, 2),
+            "error": round(error, 2),
+            "absolute_error": round(abs(error), 2),
+            "percentage_error": round(abs(error) / actual_price * 100, 2),
+            "historical_years": list(yearly_averages.keys()),
+        })
+
+    if not results:
+        return {
+            "success": False,
+            "message": "비교 가능한 백테스트 데이터가 없습니다.",
+            "historical_years": historical_years,
+            "test_year": test_year,
+        }
+
+    count = len(results)
+    mae = sum(item["absolute_error"] for item in results) / count
+    mape = sum(item["percentage_error"] for item in results) / count
+    rmse = math.sqrt(sum(item["error"] ** 2 for item in results) / count)
+    bias = sum(item["error"] for item in results) / count
+    actual_average = sum(item["actual_price"] for item in results) / count
+    predicted_average = sum(item["predicted_price"] for item in results) / count
+
+    return {
+        "success": True,
+        "model": "historical_seasonal_average",
+        "test_year": test_year,
+        "historical_years": historical_years,
+        "window_days": window_days,
+        "sample_count": count,
+        "metrics": {
+            "MAE": round(mae, 2),
+            "MAPE": round(mape, 2),
+            "RMSE": round(rmse, 2),
+            "bias": round(bias, 2),
+            "actual_average_price": round(actual_average, 2),
+            "predicted_average_price": round(predicted_average, 2),
+        },
+        "accuracy_percent": round(max(0.0, 100.0 - mape), 2),
+        "samples": results,
+    }
